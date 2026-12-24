@@ -1,12 +1,10 @@
-<img src="docs/bp.svg" height="76" alt="BP">
+<a href="https://bp.nineheavens.online"><img src="docs/banner.gif" width="100%" alt="A drop of blood and the word PRESSURE hang in the night. Below, a red car crosses a rope bridge and drives through a wall of crates"></a>
 
-2D physics for games written in [Blood](https://blood-lang.org).<br>
+**BP** is 2D physics for games, written in [Blood](https://blood-lang.org).<br>
 Tall stacks **stay up**, fast bullets **stop at walls**.<br>
 Replays match **bit for bit**, native or in the browser.
 
 **[drive it](https://bp.nineheavens.online)** &nbsp; **[play Pressure](https://bp.nineheavens.online/game)**, a game made with it
-
-<a href="https://bp.nineheavens.online"><img src="docs/road.gif" width="100%" alt="A red car drives off a rope bridge and through a wall of crates"></a>
 
 ## Use it
 

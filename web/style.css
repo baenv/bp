@@ -11,7 +11,11 @@ button{appearance:none;background:none;border:0;padding:0;color:inherit;font:inh
 :focus-visible{outline:1px solid var(--hot);outline-offset:5px}
 header,.wide,.two,footer{padding-inline:var(--edge)}
 
-header{padding-top:72px}
+header{position:relative;padding-top:72px}
+nav{position:absolute;top:24px;right:var(--edge);display:flex;gap:28px}
+.whole{white-space:nowrap}
+.hub{display:flex;align-items:center;gap:8px;color:var(--ink)}
+.hub svg{width:20px;height:20px;fill:currentColor}
 h1{display:flex;gap:2px;margin-left:-2px;color:var(--red)}
 h1 svg{display:block;height:60px;fill:currentColor}
 .bob{position:relative;transform-origin:50% -104px;animation:swing 7s cubic-bezier(.37,0,.63,1) both}

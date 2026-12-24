@@ -1,6 +1,6 @@
-//! Draws the names at the top of the two pages: BP and PRESSURE in Anton's capitals and the drop from blood-lang.org, with their
+//! Draws what stands at the top of the two pages: PRESSURE in Anton's capitals and the drop from blood-lang.org, with their
 //! edges bled like printed ink.
-//!   cargo run --release --manifest-path tools/wordmark/Cargo.toml      from the repo root; writes web/name.svg, web/pressure.svg, web/drop.svg and docs/bp.svg
+//!   cargo run --release --manifest-path tools/wordmark/Cargo.toml      from the repo root; writes web/pressure.svg and web/drop.svg
 
 use std::f64::consts::TAU;
 use ttf_parser::{Face, OutlineBuilder};
@@ -101,21 +101,17 @@ fn main() {
     let scale = EM / face.units_per_em() as f64;
     let top = face.capital_height().unwrap() as f64 * scale;
 
-    let mut names = vec![];
-    for (name, file) in [("BP", "web/name.svg"), ("PRESSURE", "web/pressure.svg")] {
-        let (mut data, mut right) = (String::new(), 0.0);
-        for (seed, letter) in name.chars().enumerate() {
-            let glyph = face.glyph_index(letter).unwrap();
-            let mut outline = Loops { loops: vec![], scale };
-            face.outline_glyph(glyph, &mut outline);
-            for points in &outline.loops {
-                data += &ink(points, seed as f64, right, top);
-            }
-            right += face.glyph_hor_advance(glyph).unwrap() as f64 * scale;
+    let (mut data, mut right) = (String::new(), 0.0);
+    for (seed, letter) in "PRESSURE".chars().enumerate() {
+        let glyph = face.glyph_index(letter).unwrap();
+        let mut outline = Loops { loops: vec![], scale };
+        face.outline_glyph(glyph, &mut outline);
+        for points in &outline.loops {
+            data += &ink(points, seed as f64, right, top);
         }
-        save(file, right, top, &data);
-        names.push((right, data));
+        right += face.glyph_hor_advance(glyph).unwrap() as f64 * scale;
     }
+    save("web/pressure.svg", right, top, &data);
 
     // The drop, in the site's own units: a round foot of radius 158 about (512, 590), and a blunt tip at the top.
     let k = top / 450.54;
@@ -130,10 +126,4 @@ fn main() {
     let drop: Vec<Point> = drop.iter().map(|&(x, y)| ((x - 354.0) * k, (748.02 - y) * k)).collect();
     let drop = ink(&drop, 7.0, 0.0, top);
     save("web/drop.svg", 316.0 * k, top, &drop);
-
-    // Both together in red, for the README.
-    let (step, (wide, name)) = (316.0 * k + 40.0, &names[0]);
-    let (w, h) = (step + wide + 2.0 * PAD, top + 2.0 * PAD);
-    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {w:.0} {h:.0}\" fill=\"#dc1f3a\"><path d=\"{drop}\"/><path transform=\"translate({step:.0} 0)\" d=\"{name}\"/></svg>\n", -PAD, -PAD);
-    std::fs::write("docs/bp.svg", svg).unwrap();
 }
