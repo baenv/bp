@@ -12,7 +12,6 @@ Replays match **bit for bit**, native or in the browser.
 
 ```sh
 blood pkg add github:baenv/bp@v0.1.0 --path bp
-blood pkg lock
 ```
 
 ```blood

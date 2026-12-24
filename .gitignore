@@ -4,3 +4,4 @@
 *.obj
 /tools/*/target/
 .DS_Store
+/.wrangler/
