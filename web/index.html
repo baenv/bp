@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BP: 2D physics in Blood</title>
+<meta name="description" content="2D rigid body physics for games written in Blood. The same input gives the same bits, native and in the browser.">
+<style>{{text:web/style.css}}</style>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="torn" x="-4%" y="-12%" width="108%" height="124%">
+    <feTurbulence type="fractalNoise" baseFrequency=".06 .28" numOctaves="2" seed="4"/>
+    <feDisplacementMap in="SourceGraphic" scale="4.5" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
+
+<main>
+<header>
+  <h1 aria-label="BP"><span class="bob">{{text:web/drop.svg}}</span>{{text:web/name.svg}}</h1>
+  <p class="lead">
+    2D physics for games written in <b class="stamp">Blood</b>.<br>
+    tall stacks <b class="stamp">stay up</b>, fast bullets <b class="stamp">stop at walls</b>.<br>
+    replays match <b class="stamp">bit for bit</b>, native or in the browser.
+  </p>
+  <p class="state"><em>first version.</em> 2D only, one thread.</p>
+  <p class="go"><a href="game.html">play Pressure, a game made with it</a><a href="https://github.com/baenv/bp">source on GitHub</a></p>
+</header>
+
+<section id="road" aria-label="The road to play on">
+  <div class="wide head">
+    <div class="tabs" id="places" role="tablist" aria-label="Which place on the road to watch"></div>
+    <p class="prompt" id="prompt"></p>
+  </div>
+  <div class="stage" id="stage">
+    <canvas id="ink" aria-label="A car drives over a rope bridge and past a crate wall, a wrecking ball, a tower and a ball pit"></canvas>
+    <div id="labels" aria-hidden="true"></div>
+    <div class="pedals"><button id="rev" aria-label="Reverse">reverse</button><button id="gas" aria-label="Drive">drive</button></div>
+  </div>
+  <div class="wide foot">
+    <input type="range" id="time" min="0" max="1200" value="1200" step="1" aria-label="Go back through the last twenty seconds">
+    <p class="ends"><span id="ago">just started</span><span id="stats"></span><span>now</span></p>
+    <p class="acts">
+      <button id="prove">replay and compare every bit</button>
+      <button id="slow" aria-pressed="false">5× slower</button>
+      <button id="again">start over</button>
+    </p>
+    <p class="verdict" id="verdict" aria-live="polite">drag the red line left to go back in time. let go to play on from there.</p>
+  </div>
+</section>
+
+<section class="two" id="speed">
+  <div class="side">
+    <h2>Racing Rapier</h2>
+    <p id="speedline"></p>
+    <p>same scenes, same number of steps, one thread, nothing allowed to sleep.</p>
+    <button id="measure" class="link">measure on this machine</button>
+    <p id="progress" aria-live="polite"></p>
+  </div>
+  <div class="main">
+    <div class="tabs" id="kinds" role="tablist" aria-label="Measured where"></div>
+    <div id="bars"></div>
+    <p class="note" id="barnote"></p>
+  </div>
+</section>
+
+<section class="two" id="same">
+  <div class="side">
+    <h2>Bit for bit</h2>
+    <p>only add, subtract, multiply, divide and square root. no clock, no random numbers. send the players' input and another machine can rebuild the whole match.</p>
+  </div>
+  <div class="main">
+    <p class="prompt">checksum of where every body is and how it moves at the last step. <span class="do" id="samedo">press measure and this browser works them out itself.</span></p>
+    <div id="sums"></div>
+  </div>
+</section>
+
+<section class="two" id="use">
+  <div class="side">
+    <h2>In your game</h2>
+    <p>one Blood package that depends on no other. reserve room once, and no step asks for memory after that.</p>
+    <p><a href="https://github.com/baenv/bp#use-it">how to add it</a></p>
+  </div>
+  <div class="main"><pre>{{text:web/sample.html}}</pre></div>
+</section>
+
+<section class="two" id="lose">
+  <div class="side">
+    <h2>Where it loses</h2>
+    <p>if you need these, use Rapier.</p>
+  </div>
+  <dl class="main" id="losses"></dl>
+</section>
+
+<footer>BP is free to use, MIT licence. Rapier 0.36.1 by Dimforge, Apache 2.0 licence. fonts Anton and JetBrains Mono, OFL licence. <a href="licences.txt">all licences</a>.</footer>
+</main>
+
+<script type="text/plain" id="bp-wasm">{{base64:build/bp.wasm.gz}}</script>
+<script type="text/plain" id="rapier-wasm">{{base64:build/rapier.wasm.gz}}</script>
+<script type="module">
+{{module:web/engines.js}}
+{{module:web/ink.js}}
+{{module:web/road.js}}
+{{module:web/numbers.js}}
+{{module:web/page.js}}
+</script>
+</html>

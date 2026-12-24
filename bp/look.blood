@@ -1,0 +1,186 @@
+/// Questions about the world that change nothing.
+namespace bp
+
+/// What a ray, a sweep or a search should see: shapes in any of `groups`, ghosts only when asked.
+@derive(Copy)
+pub struct Seek { pub groups: u32 = 0xffff_ffff, pub ghosts: bool = false, pub skip: Option<BodyId> = .None }
+
+fn World.seen(w: World, p: Part, seek: Seek) -> bool {
+    if (p.skin.groups & seek.groups) == 0 || (p.skin.ghost && !seek.ghosts) { return false }
+    if seek.skip is .Some(id) { if id.at == p.body && w.has(id) { return false } }
+    true
+}
+
+/// The first shape on the straight way from `from` to `to`. A ray that starts inside a shape does not see that shape.
+pub fn World.ray(w: World, from: Vec2, to: Vec2, seek: Seek) -> Option<RayHit> {
+    if !from.is_finite() || !to.is_finite() { return .None }
+    let l = Line { from, along: to.sub(from) }
+    let best: Option<RayHit> = .None
+    let reach: f32 = 1.0
+    for still in [true, false] {
+        let leaf = if still { w.fixed.along(l, reach, NONE) } else { w.moving.along(l, reach, NONE) }
+        while leaf != NONE {
+            let i = if still { w.fixed.nodes[leaf.to_u64()].data } else { w.moving.nodes[leaf.to_u64()].data }
+            let p = w.parts[i.to_u64()]
+            if w.seen(p, seek) {
+                let b = w.bodies[p.body.to_u64()]
+                let pose = Pose { at: b.at, rot: b.rot }
+                if ray_on(p.shape, pose.undo(from), b.rot.undo(l.along), reach) is .Some(hit) {
+                    let (share, normal) = hit
+                    reach = share
+                    best = .Some(RayHit {
+                        shape: w.shape_id(i), body: w.body_id(p.body), at: from.plus(l.along, share), normal: b.rot.apply(normal), share,
+                    })
+                }
+            }
+            leaf = if still { w.fixed.along(l, reach, leaf) } else { w.moving.along(l, reach, leaf) }
+        }
+    }
+    best
+}
+
+/// How far past its end a side still stops a ray that starts at `o`: rounding must not open a gap where two sides meet.
+@inline fn stray(o: Vec2, d: Vec2, v: Vec2) -> f32 {
+    1.0e-6 * (size(o.x) + size(o.y) + size(d.x) + size(d.y) + size(v.x) + size(v.y))
+}
+
+/// Share of the way and normal where a ray enters a shape, in the shape's frame.
+fn ray_on(s: Shape, o: Vec2, d: Vec2, reach: f32) -> Option<(f32, Vec2)> {
+    let h = s.hull
+    if s.ground {
+        let n = h.normal(0)
+        let down = d.dot(n)
+        if down >= 0.0 { return .None }
+        let t = h.corner(0).sub(o).dot(n) / down
+        if t < 0.0 || t > reach { return .None }
+        let side = h.corner(1).sub(h.corner(0))
+        let at = o.plus(d, t).sub(h.corner(0)).dot(side)
+        let past = stray(o, d, h.corner(0)) * side.length()
+        if at < -past || at > side.dot(side) + past { return .None }
+        return .Some((t, n))
+    }
+    let best: Option<(f32, Vec2)> = .None
+    let first = reach
+    if h.n > 1 {
+        // Between the sides moved out by the radius; which side it enters last is where it hits.
+        for i in 0..h.n {
+            let n = h.normal(i)
+            let down = d.dot(n)
+            if down >= 0.0 { continue }
+            let v = h.corner(i).plus(n, h.radius)
+            let t = v.sub(o).dot(n) / down
+            if t < 0.0 || t > first { continue }
+            let side = h.corner(h.after(i)).sub(h.corner(i))
+            let at = o.plus(d, t).sub(v).dot(side)
+            let past = stray(o, d, v) * side.length()
+            if at >= -past && at <= side.dot(side) + past { first = t; best = .Some((t, n)) }
+        }
+    }
+    if h.radius > 0.0 && !(s.hull.n > 1 && s.holds(o)) {
+        for i in 0..h.n {
+            let m = o.sub(h.corner(i))
+            let a = d.dot(d)
+            let b = m.dot(d)
+            let c = m.dot(m) - h.radius * h.radius
+            if a <= 0.0 || b >= 0.0 || c < 0.0 { continue }
+            // From the place where the ray passes closest: seen from far away, squares of the whole way lose the disc.
+            let pass = -b / a
+            let beside = m.plus(d, pass)
+            let left = h.radius * h.radius - beside.dot(beside)
+            if left < 0.0 { continue }
+            let t = pass - std.f32.sqrt(left / a)
+            if t >= 0.0 && t <= first { first = t; best = .Some((t, m.plus(d, t).unit(vec(0.0, 1.0)))) }
+        }
+    }
+    best
+}
+
+/// Every shape that covers `at`, into `out`, which is emptied first.
+pub fn World.at_point(w: World, at: Vec2, seek: Seek, mut out: Vec<ShapeId>) {
+    out.clear()
+    if !at.is_finite() { return }
+    let area = Area { lo: at, hi: at }
+    for still in [true, false] {
+        let leaf = if still { w.fixed.first(area) } else { w.moving.first(area) }
+        while leaf != NONE {
+            let i = if still { w.fixed.nodes[leaf.to_u64()].data } else { w.moving.nodes[leaf.to_u64()].data }
+            let p = w.parts[i.to_u64()]
+            let b = w.bodies[p.body.to_u64()]
+            if w.seen(p, seek) && p.shape.holds(Pose { at: b.at, rot: b.rot }.undo(at)) { out.push(w.shape_id(i)) }
+            leaf = if still { w.fixed.next(leaf, area) } else { w.moving.next(leaf, area) }
+        }
+    }
+}
+
+/// Every shape that overlaps `shape` put at `pose`: an explosion, a sword's reach, a place to spawn. `out` is emptied first.
+pub fn World.overlaps(w: World, shape: Shape, pose: Pose, seek: Seek, mut out: Vec<ShapeId>) {
+    out.clear()
+    if !pose.at.is_finite() || shape.ground { return }
+    let area = shape.hull.area(pose)
+    for still in [true, false] {
+        let leaf = if still { w.fixed.first(area) } else { w.moving.first(area) }
+        while leaf != NONE {
+            let i = if still { w.fixed.nodes[leaf.to_u64()].data } else { w.moving.nodes[leaf.to_u64()].data }
+            let p = w.parts[i.to_u64()]
+            let b = w.bodies[p.body.to_u64()]
+            if w.seen(p, seek) {
+                let hull = shape.hull.placed(Pose { at: b.at, rot: b.rot }.seen(pose))
+                if gap_between(p.shape.hull, hull).far <= p.shape.hull.radius + hull.radius { out.push(w.shape_id(i)) }
+            }
+            leaf = if still { w.fixed.next(leaf, area) } else { w.moving.next(leaf, area) }
+        }
+    }
+}
+
+/// The first shape in the way of `shape` moving from `pose` by `way` without turning: a character's next step. Shapes it
+/// already touches count when it moves into them, with a share of 0.
+pub fn World.sweep(w: World, shape: Shape, pose: Pose, way: Vec2, seek: Seek) -> Option<RayHit> {
+    if !pose.at.is_finite() || !way.is_finite() || shape.ground { return .None }
+    let slop = SLOP * w.settings.scale
+    let area = shape.hull.area(pose)
+    let half = area.hi.sub(area.lo).scale(0.5)
+    let l = Line { from: area.lo.add(half), along: way, grow: half.add(vec(slop, slop)) }
+    let best: Option<RayHit> = .None
+    let reach: f32 = 1.0
+    for still in [true, false] {
+        let leaf = if still { w.fixed.along(l, reach, NONE) } else { w.moving.along(l, reach, NONE) }
+        while leaf != NONE {
+            let i = if still { w.fixed.nodes[leaf.to_u64()].data } else { w.moving.nodes[leaf.to_u64()].data }
+            let p = w.parts[i.to_u64()]
+            if w.seen(p, seek) {
+                let b = w.bodies[p.body.to_u64()]
+                let there = Pose { at: b.at, rot: b.rot }
+                let from = there.undo(pose.at)
+                let turn = b.rot.seen(pose.rot)
+                let step = b.rot.undo(way)
+                let hull = p.shape.hull
+                let path = Path { from, to: from.add(step), turn0: turn, turn1: turn, center: Vec2 {} }
+                let middle = path.at(0.0).apply(shape.middle)
+                let behind = p.shape.ground && middle.sub(hull.corner(0)).dot(hull.normal(0)) < 0.0
+                let found: Option<(f32, Vec2)> = if behind { .None } else {
+                    match arrive(hull, shape.hull, path, slop) {
+                        .At { t, normal } => .Some((t, normal))
+                        .Clear => .None
+                        .Close => {
+                            let m = meet(p.shape, shape.hull.placed(path.at(0.0)), middle, 2.0 * slop, slop)
+                            if m.count > 0 && m.normal.dot(step) < 0.0 { .Some((0.0, m.normal)) } else { .None }
+                        }
+                    }
+                }
+                if found is .Some(hit) {
+                    let (share, normal) = hit
+                    if share < reach || best.is_none() {
+                        reach = share
+                        let on = gap_between(hull, shape.hull.placed(path.at(share)))
+                        best = .Some(RayHit {
+                            shape: w.shape_id(i), body: w.body_id(p.body), at: there.apply(on.on_a.plus(normal, hull.radius)),
+                            normal: b.rot.apply(normal), share,
+                        })
+                    }
+                }
+            }
+            leaf = if still { w.fixed.along(l, reach, leaf) } else { w.moving.along(l, reach, leaf) }
+        }
+    }
+    best
+}

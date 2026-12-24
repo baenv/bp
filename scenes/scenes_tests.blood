@@ -1,0 +1,44 @@
+/// Every scene ends in the state written here, on every machine and in every kind of build. When the way things move is
+/// changed on purpose, `blood test --show-output` prints the new numbers.
+namespace scenes
+
+const ENDS: [(Scene, u32, u32, u64); 9] = [
+    (.Pyramid, 8, 90, 15083561728225197281u64), (.Heap, 60, 90, 12418539527892704377u64), (.Tower, 8, 120, 1189700356258894768u64), (.Bridge, 1, 90, 7697903218081545876u64), (.Dolls, 3, 90, 16844893482261820329u64),
+    (.Drive, 1, 120, 11016127268361209988u64), (.Wrecker, 5, 120, 7481545441974789798u64), (.Bullets, 60, 60, 5743821670202088965u64), (.Grid, 6, 60, 17192473622078308709u64),
+]
+
+test "every scene ends where it always ended" {
+    let wrong: u32 = 0
+    for (scene, size, steps, end) in ENDS {
+        let w = bp.World.new(bp.Settings {})
+        let _ = build(scene.script(size).ops, mut w)?
+        for _ in 0..steps { w.step(1.0 / 60.0) }
+        if w.checksum() != end { wrong += 1; let _ = dbg(w.checksum()) }
+    }
+    assert wrong == 0
+}
+
+test "a world written to bytes and read again goes on to the same end" {
+    for (scene, size, steps, end) in ENDS {
+        let w = bp.World.new(bp.Settings {})
+        let _ = build(scene.script(size).ops, mut w)?
+        for i in 0..steps {
+            if i % 40 == 17 { w = bp.World.from_bytes(w.to_bytes())? }
+            w.step(1.0 / 60.0)
+        }
+        assert w.checksum() == end
+    }
+    let bytes = bp.World.new(bp.Settings {}).to_bytes()
+    for cut in 0..bytes.len() { assert try { let _ = bp.World.from_bytes(bytes[0..cut])?; false } catch { _ => true } }
+}
+
+test "a script that is cut short or names a stranger is refused" {
+    let ops = Scene.Bridge.script(1).ops
+    for cut in [1u64, 5, 12, 30, 47] {
+        let w = bp.World.new(bp.Settings {})
+        let ended = try { let _ = build(ops[0..ops.len() - cut], mut w)?; true } catch { _ => false }
+        assert !ended || ops.len() - cut == 0
+    }
+    let w = bp.World.new(bp.Settings {})
+    assert try { let _ = build([2.0, 7.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], mut w)?; false } catch { _ => true }
+}

@@ -1,0 +1,151 @@
+/// What the page calls. `game_new` makes the one `Game`; the page keeps its number and hands it to every other call.
+namespace game
+
+/// The room as it was after `at` steps.
+struct Save { at: u64, room: Room }
+
+/// How often the room is saved, and how many saves are kept: twenty seconds.
+const EVERY: u64 = 10
+const SAVES: u64 = 120
+
+struct Game { room: Room, log: Vec<u32> = [], saves: Vec<Save> = [] }
+
+@export("game_new")
+pub fn new() -> u64 {
+    let r = room(0) catch { _ => return 0 }
+    std.hot.box_new<Game>(Game { room: r })
+}
+
+fn Game.enter(mut g: Game, k: u32) {
+    g.room = room(std.num.min(k, ROOMS - 1)) catch { _ => return }
+    g.log.clear()
+    g.saves.clear()
+}
+
+fn Game.step(mut g: Game, keys: u32) {
+    let now = g.log.len()
+    let have = g.saves.len() > 0 && g.saves[g.saves.len() - 1].at == now
+    if now % EVERY == 0 && !have {
+        if g.saves.len() == SAVES { let _ = g.saves.remove(0) catch { _ => return } }
+        g.saves.push(Save { at: now, room: g.room.clone() })
+    }
+    g.log.push(keys)
+    g.room.step(keys) catch { _ => {} }
+}
+
+/// Goes back by `steps`, or as far as there are saves. Returns how many steps have been made then.
+fn Game.back(mut g: Game, steps: u32) -> u32 {
+    let to = g.log.len() - std.num.min(steps.to_u64(), g.log.len())
+    while g.saves.len() > 1 && g.saves[g.saves.len() - 1].at > to { let _ = g.saves.pop() catch { _ => break } }
+    if g.saves.len() == 0 { return 0 }
+    let k = g.saves.len() - 1
+    let at = g.saves[k].at
+    g.room = g.saves[k].room.clone()
+    let until = std.num.max(to, at)
+    for i in at..until { g.room.step(g.log[i]) catch { _ => {} } }
+    g.log.truncate(until)
+    until.to_u32()
+}
+
+/// x, y, cosine and sine for every body the page paints.
+fn Game.poses(g: Game, mut out: [f32]) -> u32 {
+    let n: u64 = 0
+    for b in g.room.bodies {
+        if n * 4 + 4 > out.len() { break }
+        let p = g.room.world.pose(b) catch { _ => bp.Pose {} }
+        for (k, x) in [(0u64, p.at.x), (1u64, p.at.y), (2u64, p.rot.c), (3u64, p.rot.s)] { out[n * 4 + k] = x }
+        n += 1
+    }
+    n.to_u32()
+}
+
+/// Whether the room is done, which plates are down, then for each plate its middle x, its top, what it carries and what it
+/// asks for.
+fn Game.state(g: Game, mut out: [f32]) -> u32 {
+    if out.len() < 2 + 4 * g.room.plates.len() { return 0 }
+    out[0] = if g.room.won { 1.0 } else { 0.0 }
+    out[1] = g.room.down.to_f32()
+    let n: u64 = 2
+    for p in g.room.plates {
+        let at = g.room.world.pose(p.body) catch { _ => bp.Pose {} }
+        out[n] = at.at.x
+        out[n + 1] = at.at.y + 0.1
+        out[n + 2] = g.room.world.strain(p.slide, DT) catch { _ => 0.0 }
+        out[n + 3] = p.need
+        n += 4
+    }
+    n.to_u32()
+}
+
+/// The ends of every rope that still holds.
+fn Game.ropes(g: Game, mut out: [f32]) -> u32 {
+    let n: u64 = 0
+    for j in g.room.ropes {
+        let (a, b) = g.room.world.anchors(j) catch { _ => continue }
+        if n + 4 > out.len() { break }
+        out[n] = a.x
+        out[n + 1] = a.y
+        out[n + 2] = b.x
+        out[n + 3] = b.y
+        n += 4
+    }
+    n.to_u32()
+}
+
+/// Hard hits of the last step: x, y, speed.
+fn Game.blows(g: Game, mut out: [f32]) -> u32 {
+    let n: u64 = 0
+    for b in g.room.world.blows() {
+        if n + 3 > out.len() { break }
+        out[n] = b.at.x
+        out[n + 1] = b.at.y
+        out[n + 2] = b.speed
+        n += 3
+    }
+    n.to_u32()
+}
+
+/// The walls: x, y around the air.
+fn Game.walls(g: Game, mut out: [f32]) -> u32 {
+    let n: u64 = 0
+    for p in g.room.outline {
+        if n + 2 > out.len() { break }
+        out[n] = p.x
+        out[n + 1] = p.y
+        n += 2
+    }
+    n.to_u32()
+}
+fn Game.shapes(g: Game, mut out: [f32]) -> u32 {
+    let n = std.num.min(g.room.shapes.len(), out.len())
+    for i in 0..n { out[i] = g.room.shapes[i] }
+    n.to_u32()
+}
+
+// ---- The same, by number -------------------------------------------------------------------------------------
+
+@export("game_enter")
+pub fn enter(game: u64, room: u32) { std.hot.with_box_mut<Game, ()>(game) { mut g => g.enter(room) } }
+@export("game_step")
+pub fn step(game: u64, keys: u32) { std.hot.with_box_mut<Game, ()>(game) { mut g => g.step(keys) } }
+@export("game_back")
+pub fn back(game: u64, steps: u32) -> u32 { std.hot.with_box_mut<Game, u32>(game) { mut g => g.back(steps) } }
+
+/// One way to read them all: 0 poses, 1 state, 2 ropes, 3 blows, 4 walls, 5 shapes.
+@export("game_read")
+pub fn read(game: u64, what: u32, mut out: [f32]) -> u32 {
+    let g = std.hot.box_take<Game>(game)
+    let n = if what == 0 { g.poses(mut out) } else if what == 1 { g.state(mut out) } else if what == 2 { g.ropes(mut out) }
+        else if what == 3 { g.blows(mut out) } else if what == 4 { g.walls(mut out) } else { g.shapes(mut out) }
+    std.hot.box_put<Game>(game, g)
+    n
+}
+
+/// Only what this entry reaches is exported, so it names every export; the page never calls it.
+@export("game_root")
+pub fn root(mut out: [f32]) -> u32 {
+    let g = new()
+    enter(g, 0)
+    step(g, 0)
+    back(g, 1) + read(g, 0, mut out)
+}

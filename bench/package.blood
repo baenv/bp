@@ -1,0 +1,2 @@
+/// Times bp and writes the scenes to files for another engine to load.
+Package { name: "bench", src: ".", entry: "bench.main", caps: [.Stdio, .Env, .Fs], deps: [Dep { name: "bp" }, Dep { name: "scenes" }] }

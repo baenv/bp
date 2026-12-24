@@ -1,0 +1,9 @@
+/// `game`: Pressure, a small game made with nothing but the public side of `bp`. Exported as `game_*`.
+Package {
+    name: "game"
+    src: "."
+    entry: "game.root"
+    deps: [Dep { name: "bp" }]
+    caps: []
+    ffi: Ffi { symbols: ["game_*"] }
+}

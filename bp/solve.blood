@@ -1,0 +1,378 @@
+/// Contacts, four at a time. Contacts that share a free body push the same speed, so they are given different colours,
+/// and only contacts of one colour are packed together. The order never depends on anything but the input.
+namespace bp
+
+/// Colours 0 to 15 join two free bodies, 16 to 30 a free body and one that nothing moves; those come later and so hold
+/// better. Whatever finds no colour goes one to a pack under the last.
+const COLORS: u64 = 32
+const FREE_COLORS: u32 = 0x0000_ffff
+const HARD_COLORS: u32 = 0x7fff_0000
+
+/// One touching place of four contacts.
+@derive(Copy)
+struct Row {
+    rax: [f32; 4] = [0.0; 4]
+    ray: [f32; 4] = [0.0; 4]
+    rbx: [f32; 4] = [0.0; 4]
+    rby: [f32; 4] = [0.0; 4]
+    /// The gap less what the arms already account for.
+    gap: [f32; 4] = [0.0; 4]
+    /// What the bodies weigh against a push here, along the normal and along the surface.
+    nm: [f32; 4] = [0.0; 4]
+    tm: [f32; 4] = [0.0; 4]
+    push: [f32; 4] = [0.0; 4]
+    rub: [f32; 4] = [0.0; 4]
+    /// Speed along the normal before the step, and the strongest push during it.
+    closing: [f32; 4] = [0.0; 4]
+    most: [f32; 4] = [0.0; 4]
+}
+
+@derive(Copy)
+struct Pack {
+    from: [u32; 4] = [NONE; 4]
+    sa: [u32; 4] = [0; 4]
+    sb: [u32; 4] = [0; 4]
+    ima: [f32; 4] = [0.0; 4]
+    iia: [f32; 4] = [0.0; 4]
+    imb: [f32; 4] = [0.0; 4]
+    iib: [f32; 4] = [0.0; 4]
+    nx: [f32; 4] = [0.0; 4]
+    ny: [f32; 4] = [0.0; 4]
+    friction: [f32; 4] = [0.0; 4]
+    bounce: [f32; 4] = [0.0; 4]
+    pull: [f32; 4] = [0.0; 4]
+    mass: [f32; 4] = [1.0; 4]
+    keep: [f32; 4] = [0.0; 4]
+    bounces: bool = false
+    rows: [Row; 2] = [Row {}, Row {}]
+}
+
+/// A spring of `hertz` and `damping` as a constraint over small steps of `h` seconds. One of 0 hertz does nothing.
+fn soft(hertz: f32, damping: f32, h: f32) -> Soft {
+    if hertz <= 1.0e-6 { return Soft { pull: 0.0, mass: 0.0, keep: 1.0 } }
+    let omega = 2.0 * PI * hertz
+    let a1 = 2.0 * damping + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { pull: omega / a1, mass: a2 * a3, keep: a3 }
+}
+
+/// Everything one small step needs to know about time.
+@derive(Copy)
+struct Pace { h: f32, per: f32, contact: Soft, hard: Soft, joint: Soft, push: f32 }
+
+fn pace(dt: f32, s: Settings) -> Pace {
+    let h = dt / s.substeps.to_f32()
+    // As stiff as this many small steps can follow. A softer contact lets a tall stack bend until it falls over.
+    let hertz = 0.25 / h
+    Pace {
+        h, per: 1.0 / h, contact: soft(hertz, 10.0, h), hard: soft(2.0 * hertz, 10.0, h), joint: soft(hertz, 2.0, h),
+        push: 3.0 * s.scale,
+    }
+}
+
+/// Colours the touching contacts and packs them.
+fn World.pack(w: World, mut d: Desk, p: Pace) {
+    let room: [u64; 32] = [0; 32]
+    for _ in 0..w.awake.len() + 1 { d.colors.push(0) }
+    for i in w.active {
+        let c = w.contacts[i.to_u64()]
+        if c.count == 0 || c.ghost || c.pass != .No { continue }
+        let a = w.bodies[c.body_a.to_u64()]
+        let b = w.bodies[c.body_b.to_u64()]
+        let color: u32 = 31
+        if a.kind == .Free && b.kind == .Free {
+            let sa = a.slot.to_u64() + 1
+            let sb = b.slot.to_u64() + 1
+            let open = ~(d.colors[sa] | d.colors[sb]) & FREE_COLORS
+            if open != 0 {
+                color = open.trailing_zeros()
+                d.colors[sa] = d.colors[sa] | (1 << color)
+                d.colors[sb] = d.colors[sb] | (1 << color)
+            }
+        } else {
+            let s = (if a.kind == .Free { a.slot } else { b.slot }).to_u64() + 1
+            let open = ~d.colors[s] & HARD_COLORS
+            if open != 0 {
+                color = open.trailing_zeros()
+                d.colors[s] = d.colors[s] | (1 << color)
+            }
+        }
+        d.picked.push(i)
+        d.color_of.push(color)
+        room[color.to_u64()] += 1
+    }
+    // Where each colour starts, in lanes.
+    let next: [u64; 32] = [0; 32]
+    let at: u64 = 0
+    for k in 0..COLORS {
+        next[k] = at
+        at += if k == 31 { room[k] * 4 } else { (room[k] + 3) / 4 * 4 }
+    }
+    for _ in 0..at / 4 { d.packs.push(Pack {}) }
+    for k in 0..d.picked.len() {
+        let color = d.color_of[k].to_u64()
+        let lane = next[color]
+        next[color] = lane + (if color == 31 { 4 } else { 1 })
+        w.fill(mut d.packs[lane / 4], lane % 4, d.picked[k], p)
+    }
+}
+
+fn World.fill(w: World, mut out: Pack, l: u64, i: u32, p: Pace) {
+    let c = w.contacts[i.to_u64()]
+    let a = w.bodies[c.body_a.to_u64()]
+    let b = w.bodies[c.body_b.to_u64()]
+    let n = c.normal
+    let t = n.right()
+    let s = if a.im == 0.0 || b.im == 0.0 { p.hard } else { p.contact }
+    out.from[l] = i
+    out.sa[l] = if a.slot == NONE { 0 } else { a.slot + 1 }
+    out.sb[l] = if b.slot == NONE { 0 } else { b.slot + 1 }
+    out.ima[l] = a.im
+    out.iia[l] = a.ii
+    out.imb[l] = b.im
+    out.iib[l] = b.ii
+    out.nx[l] = n.x
+    out.ny[l] = n.y
+    out.friction[l] = c.friction
+    out.bounce[l] = c.bounce
+    out.pull[l] = s.pull
+    out.mass[l] = s.mass
+    out.keep[l] = s.keep
+    if c.bounce > 0.0 { out.bounces = true }
+    let im = a.im + b.im
+    for k in 0..c.count {
+        let q = c.spots[k]
+        let an = q.ra.cross(n)
+        let bn = q.rb.cross(n)
+        let at = q.ra.cross(t)
+        let bt = q.rb.cross(t)
+        let v = b.v.add(q.rb.left().scale(b.w)).sub(a.v).sub(q.ra.left().scale(a.w))
+        out.rows[k].rax[l] = q.ra.x
+        out.rows[k].ray[l] = q.ra.y
+        out.rows[k].rbx[l] = q.rb.x
+        out.rows[k].rby[l] = q.rb.y
+        out.rows[k].gap[l] = q.gap - q.rb.sub(q.ra).dot(n)
+        out.rows[k].nm[l] = 1.0 / (im + a.ii * an * an + b.ii * bn * bn)
+        out.rows[k].tm[l] = 1.0 / (im + a.ii * at * at + b.ii * bt * bt)
+        out.rows[k].push[l] = q.push
+        out.rows[k].rub[l] = q.rub
+        out.rows[k].closing[l] = v.dot(n)
+    }
+}
+
+/// The two bodies of four contacts.
+@derive(Copy)
+struct Eight { vax: F4, vay: F4, wa: F4, vbx: F4, vby: F4, wb: F4 }
+
+@inline(always)
+fn gather(m: [Motion], sa: [u32; 4], sb: [u32; 4]) -> Eight {
+    let a0 = m[sa[0].to_u64()]
+    let a1 = m[sa[1].to_u64()]
+    let a2 = m[sa[2].to_u64()]
+    let a3 = m[sa[3].to_u64()]
+    let b0 = m[sb[0].to_u64()]
+    let b1 = m[sb[1].to_u64()]
+    let b2 = m[sb[2].to_u64()]
+    let b3 = m[sb[3].to_u64()]
+    Eight {
+        vax: four([a0.vx, a1.vx, a2.vx, a3.vx]), vay: four([a0.vy, a1.vy, a2.vy, a3.vy]), wa: four([a0.w, a1.w, a2.w, a3.w]),
+        vbx: four([b0.vx, b1.vx, b2.vx, b3.vx]), vby: four([b0.vy, b1.vy, b2.vy, b3.vy]), wb: four([b0.w, b1.w, b2.w, b3.w]),
+    }
+}
+
+@inline(always)
+fn scatter(mut m: [Motion], sa: [u32; 4], sb: [u32; 4], e: Eight) {
+    let ax = e.vax.lanes()
+    let ay = e.vay.lanes()
+    let aw = e.wa.lanes()
+    let bx = e.vbx.lanes()
+    let by = e.vby.lanes()
+    let bw = e.wb.lanes()
+    for l in 0..4u64 {
+        let i = sa[l].to_u64()
+        m[i].vx = ax[l]
+        m[i].vy = ay[l]
+        m[i].w = aw[l]
+        let j = sb[l].to_u64()
+        m[j].vx = bx[l]
+        m[j].vy = by[l]
+        m[j].w = bw[l]
+    }
+}
+
+/// Where four contacts touch, from each centre.
+@derive(Copy)
+struct Arm { ax: F4, ay: F4, bx: F4, by: F4 }
+
+@inline(always)
+fn Row.arm(r: Row) -> Arm { Arm { ax: four(r.rax), ay: four(r.ray), bx: four(r.rbx), by: four(r.rby) } }
+
+/// How far four bodies have come since the step began.
+@derive(Copy)
+struct Far { x: F4, y: F4, c: F4, s: F4 }
+
+@inline(always)
+fn far(m: [Motion], sa: [u32; 4], sb: [u32; 4]) -> (Far, Far) {
+    let a0 = m[sa[0].to_u64()]
+    let a1 = m[sa[1].to_u64()]
+    let a2 = m[sa[2].to_u64()]
+    let a3 = m[sa[3].to_u64()]
+    let b0 = m[sb[0].to_u64()]
+    let b1 = m[sb[1].to_u64()]
+    let b2 = m[sb[2].to_u64()]
+    let b3 = m[sb[3].to_u64()]
+    (
+        Far { x: four([a0.x, a1.x, a2.x, a3.x]), y: four([a0.y, a1.y, a2.y, a3.y]), c: four([a0.c, a1.c, a2.c, a3.c]), s: four([a0.s, a1.s, a2.s, a3.s]) },
+        Far { x: four([b0.x, b1.x, b2.x, b3.x]), y: four([b0.y, b1.y, b2.y, b3.y]), c: four([b0.c, b1.c, b2.c, b3.c]), s: four([b0.s, b1.s, b2.s, b3.s]) },
+    )
+}
+
+/// Pushes along (x, y) at one row, with what the four pairs weigh.
+@derive(Copy)
+struct Arms { ima: F4, iia: F4, imb: F4, iib: F4 }
+
+@inline(always)
+fn Eight.pushed(e: Eight, g: Arms, r: Arm, x: F4, y: F4) -> Eight {
+    let turn_a = r.ax.mul(y).sub(r.ay.mul(x))
+    let turn_b = r.bx.mul(y).sub(r.by.mul(x))
+    Eight {
+        vax: e.vax.sub(g.ima.mul(x)), vay: e.vay.sub(g.ima.mul(y)), wa: e.wa.sub(g.iia.mul(turn_a)),
+        vbx: e.vbx.add(g.imb.mul(x)), vby: e.vby.add(g.imb.mul(y)), wb: e.wb.add(g.iib.mul(turn_b)),
+    }
+}
+
+/// How fast b moves away from a at one row, along (x, y).
+@inline(always)
+fn Eight.along(e: Eight, r: Arm, x: F4, y: F4) -> F4 {
+    let vx = e.vbx.sub(e.wb.mul(r.by)).sub(e.vax.sub(e.wa.mul(r.ay)))
+    let vy = e.vby.add(e.wb.mul(r.bx)).sub(e.vay.add(e.wa.mul(r.ax)))
+    vx.mul(x).add(vy.mul(y))
+}
+
+/// Gives every contact the push it ended the last small step with.
+fn start_contacts(packs: [Pack], mut m: [Motion]) {
+    for p in packs {
+        let g = Arms { ima: four(p.ima), iia: four(p.iia), imb: four(p.imb), iib: four(p.iib) }
+        let nx = four(p.nx)
+        let ny = four(p.ny)
+        let e = gather(m, p.sa, p.sb)
+        for k in 0..2u64 {
+            let r = p.rows[k]
+            let push = four(r.push)
+            let rub = four(r.rub)
+            e = e.pushed(g, r.arm(), push.mul(nx).add(rub.mul(ny)), push.mul(ny).sub(rub.mul(nx)))
+        }
+        scatter(mut m, p.sa, p.sb, e)
+    }
+}
+
+/// One pass over all contacts. `firm` also pushes overlaps apart; the pass without it takes that extra speed back out.
+@inline(always)
+fn solve_contacts(mut packs: [Pack], mut m: [Motion], pace: Pace, firm: bool) {
+    for i in 0..packs.len() { packs[i].solve(mut m, pace, firm) }
+}
+
+@inline(always)
+fn Pack.solve(mut p: Pack, mut m: [Motion], pace: Pace, firm: bool) {
+    let zero = all(0.0)
+    let whole = all(1.0)
+    let g = Arms { ima: four(p.ima), iia: four(p.iia), imb: four(p.imb), iib: four(p.iib) }
+    let nx = four(p.nx)
+    let ny = four(p.ny)
+    let friction = four(p.friction)
+    let pull = four(p.pull)
+    let mass = four(p.mass)
+    let keep = four(p.keep)
+    let e = gather(m, p.sa, p.sb)
+    let (qa, qb) = far(m, p.sa, p.sb)
+    // Friction first: what keeps things apart has the last word.
+    for k in 0..2u64 {
+        let r = p.rows[k].arm()
+        let old = four(p.rows[k].rub)
+        let most = friction.mul(four(p.rows[k].push))
+        let want = old.sub(four(p.rows[k].tm).mul(e.along(r, ny, zero.sub(nx))))
+        let now = want.max(zero.sub(most)).min(most)
+        let add = now.sub(old)
+        p.rows[k].rub = now.lanes()
+        e = e.pushed(g, r, add.mul(ny), zero.sub(add.mul(nx)))
+    }
+    for k in 0..2u64 {
+        let r = p.rows[k].arm()
+        let sx = qb.x.sub(qa.x).add(qb.c.mul(r.bx).sub(qb.s.mul(r.by))).sub(qa.c.mul(r.ax).sub(qa.s.mul(r.ay)))
+        let sy = qb.y.sub(qa.y).add(qb.s.mul(r.bx).add(qb.c.mul(r.by))).sub(qa.s.mul(r.ax).add(qa.c.mul(r.ay)))
+        let gap = sx.mul(nx).add(sy.mul(ny)).add(four(p.rows[k].gap))
+        // Apart: only stop what would overlap by the end of this small step.
+        let wait = gap.mul(all(pace.per))
+        let old = four(p.rows[k].push)
+        let nm = four(p.rows[k].nm)
+        let v = e.along(r, nx, ny)
+        let now = if firm {
+            let bias = gap.over(zero, wait, pull.mul(gap).max(all(-pace.push)))
+            let share = gap.over(zero, whole, mass)
+            let lost = gap.over(zero, zero, keep)
+            old.sub(nm.mul(share).mul(v.add(bias))).sub(lost.mul(old)).max(zero)
+        } else {
+            old.sub(nm.mul(v.add(wait.max(zero)))).max(zero)
+        }
+        let add = now.sub(old)
+        p.rows[k].push = now.lanes()
+        p.rows[k].most = four(p.rows[k].most).max(now).lanes()
+        e = e.pushed(g, r, add.mul(nx), add.mul(ny))
+    }
+    scatter(mut m, p.sa, p.sb, e)
+}
+
+@inline(never) fn press_contacts(mut packs: [Pack], mut m: [Motion], pace: Pace) { solve_contacts(mut packs, mut m, pace, true) }
+@inline(never) fn relax_contacts(mut packs: [Pack], mut m: [Motion], pace: Pace) { solve_contacts(mut packs, mut m, pace, false) }
+
+/// Sends back what bounces, once the step has found out how hard it hit.
+fn bounce_contacts(mut packs: [Pack], mut m: [Motion], from: f32) {
+    let zero = all(0.0)
+    for i in 0..packs.len() {
+        let p = packs[i]
+        if !p.bounces { continue }
+        let g = Arms { ima: four(p.ima), iia: four(p.iia), imb: four(p.imb), iib: four(p.iib) }
+        let nx = four(p.nx)
+        let ny = four(p.ny)
+        let e = gather(m, p.sa, p.sb)
+        for k in 0..2u64 {
+            let r = p.rows[k]
+            let old = four(r.push)
+            let closing = four(r.closing)
+            let want = old.sub(four(r.nm).mul(e.along(r.arm(), nx, ny).add(four(p.bounce).mul(closing)))).max(zero)
+            let hit = four(r.most).over(zero, want, old)
+            let now = closing.over(all(-from), old, four(p.bounce).over(zero, hit, old))
+            let add = now.sub(old)
+            packs[i].rows[k].push = now.lanes()
+            e = e.pushed(g, r.arm(), add.mul(nx), add.mul(ny))
+        }
+        scatter(mut m, p.sa, p.sb, e)
+    }
+}
+
+/// Hands the pushes back to the contacts and lists the hard blows.
+fn World.unpack(mut w: World, packs: [Pack]) {
+    let from = w.settings.blow_from * w.settings.scale
+    for p in packs {
+        for l in 0..4u64 {
+            if p.from[l] == NONE { continue }
+            let i = p.from[l].to_u64()
+            let fastest = from
+            let hit = NONE
+            for k in 0..w.contacts[i].count {
+                w.contacts[i].spots[k].push = p.rows[k].push[l]
+                w.contacts[i].spots[k].rub = p.rows[k].rub[l]
+                if -p.rows[k].closing[l] > fastest && p.rows[k].most[l] > 0.0 {
+                    fastest = -p.rows[k].closing[l]
+                    hit = k.to_u32()
+                }
+            }
+            if hit != NONE {
+                let c = w.contacts[i]
+                let at = w.bodies[c.body_a.to_u64()].center.add(c.spots[hit.to_u64()].ra)
+                w.hard.push(Blow { a: w.shape_id(c.a), b: w.shape_id(c.b), at, normal: c.normal, speed: fastest })
+            }
+        }
+    }
+}

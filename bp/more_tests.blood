@@ -1,0 +1,147 @@
+/// Slides, ledges, outlines that fold in, and worlds as bytes.
+namespace bp
+
+test "a slide carries its load along its line, straight, and stops at its ends" {
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    let lift = w.add(Body {})?
+    w.attach(lift, Shape.block(2.0, 0.2)?, Skin {})?
+    let up = Hold.Slide { axis: vec(0.0, 3.0), travel: .Some(Range { lo: -1.0, hi: 4.0 }), motor: .Some(Motor { speed: 2.0, torque: 500.0 }) }
+    let j = w.join(g, Vec2 {}, lift, Vec2 {}, up, false)?
+    // Off the middle, so that it leans on the line.
+    let load = w.crate(1.5, 0.71, 0.5)?
+    for i in 0..240u32 {
+        w.step(1.0 / 60.0)
+        let p = w.pose(lift)?
+        assert p.at.x.abs() < 0.01 && p.rot.s.abs() < 0.01
+        if i == 60 { assert (p.at.y - 2.0).abs() < 0.1 }
+    }
+    assert (w.pose(lift)?.at.y - 4.0).abs() < 0.02 && (w.pose(load)?.at.y - 4.7).abs() < 0.03
+    w.drive(j, .None)?
+    for _ in 0..240u32 { w.step(1.0 / 60.0) }
+    assert (w.pose(lift)?.at.y + 1.0).abs() < 0.02
+    // Too weak to lift: it stays down. The joint tells what it carries, about the weight of both.
+    w.drive(j, .Some(Motor { speed: 2.0, torque: 5.0 }))?
+    for _ in 0..60u32 { w.step(1.0 / 60.0) }
+    assert (w.pose(lift)?.at.y + 1.0).abs() < 0.02
+    let carried = w.strain(j, 1.0 / 60.0)?
+    let weight = 10.0 * (w.mass(lift)? + w.mass(load)?)
+    assert carried > 0.9 * weight && carried < 1.1 * weight
+}
+
+test "a slide between two moving bodies keeps their turn and changes nothing about their common path" {
+    let w = World.new(Settings { gravity: Vec2 {}, sleep: false })
+    let a = w.crate(0.0, 0.0, 0.5)?
+    let b = w.crate(2.0, 0.0, 0.5)?
+    let _ = w.join(a, Vec2 {}, b, vec(2.0, 0.0), .Slide { axis: vec(1.0, 0.0), travel: .Some(Range { lo: 1.2, hi: 3.0 }), motor: .None }, false)?
+    w.knock(b, vec(0.5, 1.0), vec(2.0, 0.3))?
+    let middle = w.center(a)?.add(w.center(b)?).scale(0.5)
+    for i in 0..600u32 {
+        w.step(1.0 / 60.0)
+        let (p, q) = (w.pose(a)?, w.pose(b)?)
+        assert p.rot.seen(q.rot).s.abs() < 0.01
+        let off = p.undo(q.at)
+        assert off.y.abs() < 0.02 && off.x > 1.17 && off.x < 3.03
+        let now = p.at.add(q.at).scale(0.5)
+        let want = middle.plus(vec(0.25, 0.5), (i + 1).to_f32() / 60.0)
+        assert now.sub(want).length() < 0.01
+    }
+}
+
+test "a ledge lets a jumper up and holds it, until it is told to let go" {
+    // A box and a disc through a thin board and a thick beam, from slow to fast.
+    for (half, speed, round) in [(0.1f32, 9.0f32, false), (0.1f32, 16.0f32, true), (0.4f32, 10.0f32, false), (0.02f32, 30.0f32, true)] {
+        let w = World.new(Settings {})
+        let g = w.add(Body { kind: .Fixed })?
+        let _ = w.ground(g, [vec(-20.0, 0.0), vec(20.0, 0.0)], false, Skin {})?
+        w.attach(g, Shape.block_at(3.0, half, Pose { at: vec(0.0, 3.0) })?, Skin { one_way: true })?
+        let b = w.add(Body { at: vec(0.0, 0.5) })?
+        w.attach(b, if round { Shape.ball(0.5)? } else { Shape.block(0.5, 0.5)? }, Skin {})?
+        for _ in 0..10u32 { w.step(1.0 / 60.0) }
+        w.set_velocity(b, vec(0.0, speed))?
+        let before = speed
+        for _ in 0..200u32 {
+            w.step(1.0 / 60.0)
+            let v = w.velocity(b)?.y
+            // On its way up nothing but its weight slows it, and nothing ever throws it.
+            if before > 0.5 && w.pose(b)?.at.y < 3.4 { assert (before - v - 1.0 / 6.0).abs() < 0.01 }
+            assert v < before + 0.05 || before < 0.05
+            before = v
+        }
+        for _ in 0..240u32 { w.step(1.0 / 60.0) }
+        assert (w.pose(b)?.at.y - (3.5 + half)).abs() < 0.02
+        w.sink(b)?
+        let left = false
+        for _ in 0..120u32 { w.step(1.0 / 60.0); if w.parted().len() > 0 { left = true } }
+        assert left && (w.pose(b)?.at.y - 0.5).abs() < 0.02
+    }
+}
+
+test "a ledge holds what falls on it fast, and one walks from ledge to ledge" {
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    for i in 0..5u32 { w.attach(g, Shape.block_at(1.0, 0.1, Pose { at: vec(i.to_f32() * 2.0, 0.0) })?, Skin { one_way: true })? }
+    let stone = w.add(Body { at: vec(0.0, 30.0), velocity: vec(0.0, -200.0) })?
+    w.attach(stone, Shape.ball(0.2)?, Skin {})?
+    let walker = w.add(Body { at: vec(1.0, 0.6), upright: true })?
+    w.attach(walker, Shape.block(0.3, 0.5)?, Skin { friction: 0.0 })?
+    for _ in 0..120u32 {
+        w.set_velocity(walker, vec(3.0, w.velocity(walker)?.y))?
+        w.step(1.0 / 60.0)
+        assert w.pose(stone)?.at.y > 0.25 && w.pose(walker)?.at.y > 0.58
+    }
+}
+
+fn inside(ring: [Vec2], p: Vec2) -> bool {
+    let odd = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) { odd = !odd }
+    }
+    odd
+}
+
+test "the pieces of an outline cover it exactly" (seed: u64) {
+    let d = Dice { state: seed.to_u32().wrapping_mul(7919u32) + 3 }
+    // A star with uneven arms: its corners go around the middle, so its sides never cross.
+    let n = 5 + d.roll(0.0, 20.0).to_u32()
+    let ring: Vec<Vec2> = []
+    for i in 0..n { ring.push(vec(3.0, 1.0).plus(Rot.of(6.2831853 * i.to_f32() / n.to_f32()).apply(vec(1.0, 0.0)), d.roll(0.5, 4.0))) }
+    if seed % 2 == 0 { ring.reverse() }
+    let pieces = Shape.split(ring)?
+    assert pieces.len() < n.to_u64() - 2 || n < 6
+    let area: f32 = 0.0
+    for s in pieces { assert s.corners() <= MAX_CORNERS; area += weigh(s.hull).mass }
+    assert (area - 0.5 * turning(ring).abs()).abs() < 0.001 * area
+    for _ in 0..200u32 {
+        let p = vec(d.roll(-1.0, 7.0), d.roll(-3.0, 5.0))
+        let near = false
+        for i in 0..ring.len() { if round_on(Shape { hull: hull_of([ring[i], ring[(i + 1) % ring.len()]], 0.01), middle: p }, Hull { xs: [p.x; 8], ys: [p.y; 8] }, 0.0).count > 0 { near = true } }
+        if near { continue }
+        let any = false
+        for s in pieces { if s.holds(p) { any = true } }
+        assert any == inside(ring, p)
+    }
+}
+
+test "outlines that make no sense are refused, and simple ones stay whole" {
+    let bow = [vec(0.0, 0.0), vec(1.0, 1.0), vec(1.0, 0.0), vec(0.0, 1.0)]
+    let line = [vec(0.0, 0.0), vec(1.0, 0.0), vec(2.0, 0.0)]
+    let hole = [vec(0.0, 0.0), vec(1.0, 1.0 / 0.0), vec(1.0, 0.0)]
+    for bad in [bow.to_vec(), line.to_vec(), hole.to_vec(), []] {
+        assert try { let _ = Shape.split(bad)?; false } catch { _ => true }
+    }
+    assert Shape.split([vec(0.0, 0.0), vec(1.0, 0.0), vec(1.0, 1.0), vec(0.0, 1.0)])?.len() == 1
+    // A cup holds water, or at least a ball.
+    let cup = [vec(-1.0, 0.0), vec(1.0, 0.0), vec(1.0, 2.0), vec(0.8, 2.0), vec(0.8, 0.2), vec(-0.8, 0.2), vec(-0.8, 2.0), vec(-1.0, 2.0)]
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    let _ = w.ground(g, [vec(-20.0, 0.0), vec(20.0, 0.0)], false, Skin {})?
+    let c = w.add(Body {})?
+    for s in Shape.split(cup)? { w.attach(c, s, Skin {})? }
+    let b = w.add(Body { at: vec(0.3, 3.0) })?
+    w.attach(b, Shape.ball(0.3)?, Skin {})?
+    for _ in 0..240u32 { w.step(1.0 / 60.0) }
+    assert (w.pose(b)?.at.y - 0.5).abs() < 0.03 && w.pose(c)?.at.y.abs() < 0.02
+}

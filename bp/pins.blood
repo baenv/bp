@@ -1,0 +1,342 @@
+/// Pins, four at a time where they can be. Chains, bridges and dolls are made of them, so they get lists of their own with
+/// only what solving reads.
+namespace bp
+
+/// Four pins of one depth.
+@derive(Copy)
+struct Quad {
+    from: [u32; 4] = [NONE; 4]
+    sa: [u32; 4] = [0; 4]
+    sb: [u32; 4] = [0; 4]
+    ima: [f32; 4] = [0.0; 4]
+    iia: [f32; 4] = [0.0; 4]
+    imb: [f32; 4] = [0.0; 4]
+    iib: [f32; 4] = [0.0; 4]
+    rax: [f32; 4] = [0.0; 4]
+    ray: [f32; 4] = [0.0; 4]
+    rbx: [f32; 4] = [0.0; 4]
+    rby: [f32; 4] = [0.0; 4]
+    /// From one middle to the other.
+    bx: [f32; 4] = [0.0; 4]
+    by: [f32; 4] = [0.0; 4]
+    px: [f32; 4] = [0.0; 4]
+    py: [f32; 4] = [0.0; 4]
+    /// Whether any of the four has a limit or a motor. The rest is only for those.
+    turning: bool = false
+    turn_mass: [f32; 4] = [0.0; 4]
+    angle: [f32; 4] = [0.0; 4]
+    /// So far away that it stops nothing, unless the pin says otherwise.
+    lo: [f32; 4] = [-1.0e9; 4]
+    hi: [f32; 4] = [1.0e9; 4]
+    low: [f32; 4] = [0.0; 4]
+    high: [f32; 4] = [0.0; 4]
+    speed: [f32; 4] = [0.0; 4]
+    most: [f32; 4] = [0.0; 4]
+    motor: [f32; 4] = [0.0; 4]
+}
+
+/// How many of the fours and of the single ones come next.
+@derive(Copy)
+struct Round { quads: u32, pins: u32 }
+
+/// Room for the lists of a step, made when joints are, so that a step never asks for any.
+fn Desk.room_for(mut d: Desk, joints: u64, bodies: u64) {
+    d.joints.reserve(joints)
+    d.tied.reserve(joints)
+    d.pins.reserve(joints)
+    d.quads.reserve(joints / 3 + 1)
+    d.rounds.reserve(joints)
+    d.depth.reserve(bodies + 1)
+    d.level.reserve(joints)
+    d.starts.reserve(2 * joints + 3)
+    d.order.reserve(joints)
+}
+
+/// A pin gives the same result however it is solved, as long as those before it that hold one of its bodies are done. So
+/// each gets a depth, one more than the deepest of those. Pins of one depth share no body and go four at a time, and the
+/// end is the same to the last bit as going through them in the order they were made: a chain made from its hook down
+/// stays taut.
+fn Desk.sort_pins(mut d: Desk) {
+    let n = d.tied.len()
+    if n == 0 { return }
+    for _ in 0..d.motion.len() { d.depth.push(0) }
+    let deepest: u32 = 0
+    for p in d.tied {
+        let deep = 1 + std.num.max(d.depth[p.sa.to_u64()], d.depth[p.sb.to_u64()])
+        // Place 0 never moves, so any number may hang from it at once.
+        if p.sa != 0 { d.depth[p.sa.to_u64()] = deep }
+        if p.sb != 0 { d.depth[p.sb.to_u64()] = deep }
+        deepest = std.num.max(deepest, deep)
+        d.level.push(2 * (deep - 1) + (if p.driven || p.limited { 1 } else { 0 }))
+    }
+    for _ in 0..2 * deepest + 2 { d.starts.push(0) }
+    for l in d.level { d.starts[l.to_u64() + 1] += 1 }
+    for k in 1..d.starts.len() { d.starts[k] += d.starts[k - 1] }
+    for _ in 0..n { d.order.push(0) }
+    // Fills each level from its start, which moves on; afterwards a start is where the next level begins.
+    for i in 0..n {
+        let l = d.level[i].to_u64()
+        d.order[d.starts[l].to_u64()] = i.to_u32()
+        d.starts[l] += 1
+    }
+    let from: u64 = 0
+    for k in 0..deepest.to_u64() {
+        let round = Round { quads: 0, pins: 0 }
+        for half in 0..2u64 {
+            let to = d.starts[2 * k + half].to_u64()
+            // Three are still quicker together, two are not.
+            while to - from >= 3 {
+                let q = Quad { turning: half == 1 }
+                for l in 0..std.num.min(4u64, to - from) { q.put(l, d.tied[d.order[from + l].to_u64()]) }
+                from += std.num.min(4u64, to - from)
+                d.quads.push(q)
+                round.quads += 1
+            }
+            while from < to {
+                d.pins.push(d.tied[d.order[from].to_u64()])
+                round.pins += 1
+                from += 1
+            }
+        }
+        d.rounds.push(round)
+    }
+    d.tied.clear()
+    d.depth.clear()
+    d.level.clear()
+    d.starts.clear()
+    d.order.clear()
+}
+
+fn Quad.put(mut q: Quad, l: u64, p: Pinned) {
+    q.from[l] = p.from
+    q.sa[l] = p.sa
+    q.sb[l] = p.sb
+    q.ima[l] = p.ima
+    q.iia[l] = p.iia
+    q.imb[l] = p.imb
+    q.iib[l] = p.iib
+    q.rax[l] = p.ra.x
+    q.ray[l] = p.ra.y
+    q.rbx[l] = p.rb.x
+    q.rby[l] = p.rb.y
+    q.bx[l] = p.between.x
+    q.by[l] = p.between.y
+    q.px[l] = p.push.x
+    q.py[l] = p.push.y
+    q.turn_mass[l] = p.turn_mass
+    if p.limited {
+        q.angle[l] = p.angle
+        q.lo[l] = p.lo
+        q.hi[l] = p.hi
+        q.low[l] = p.low
+        q.high[l] = p.high
+    }
+    if p.driven {
+        q.speed[l] = p.speed
+        q.most[l] = p.most
+        q.motor[l] = p.motor
+    }
+}
+
+/// Hands the pushes of the pins back to the joints. The others work in place.
+fn World.keep_pins(mut w: World, d: Desk) {
+    for p in d.pins {
+        let i = p.from.to_u64()
+        w.joints[i].push = p.push
+        w.joints[i].low = p.low
+        w.joints[i].high = p.high
+        w.joints[i].motor = p.motor
+    }
+    for q in d.quads {
+        for l in 0..4u64 {
+            if q.from[l] == NONE { continue }
+            let i = q.from[l].to_u64()
+            w.joints[i].push = vec(q.px[l], q.py[l])
+            w.joints[i].low = q.low[l]
+            w.joints[i].high = q.high[l]
+            w.joints[i].motor = q.motor[l]
+        }
+    }
+}
+
+fn start_pins(d: Desk, mut m: [Motion]) {
+    let q: u64 = 0
+    let p: u64 = 0
+    for r in d.rounds {
+        for _ in 0..r.quads { d.quads[q].start(mut m); q += 1 }
+        for _ in 0..r.pins { d.pins[p].start(mut m); p += 1 }
+    }
+}
+
+fn solve_pins(rounds: [Round], mut quads: [Quad], mut pins: [Pinned], mut m: [Motion], pace: Pace, firm: bool) {
+    let q: u64 = 0
+    let p: u64 = 0
+    for r in rounds {
+        for _ in 0..r.quads { quads[q].solve(mut m, pace, firm); q += 1 }
+        for _ in 0..r.pins { pins[p].solve(mut m, pace, firm); p += 1 }
+    }
+}
+
+// ---- One ------------------------------------------------------------------------------------------------------
+
+@inline(always)
+fn Pinned.start(p: Pinned, mut m: [Motion]) {
+    let a = m[p.sa.to_u64()]
+    let b = m[p.sb.to_u64()]
+    let ra = Rot { c: a.c, s: a.s }.apply(p.ra)
+    let rb = Rot { c: b.c, s: b.s }.apply(p.rb)
+    let turn = p.motor + p.low - p.high
+    m[p.sa.to_u64()].vx = a.vx - p.ima * p.push.x
+    m[p.sa.to_u64()].vy = a.vy - p.ima * p.push.y
+    m[p.sa.to_u64()].w = a.w - p.iia * (ra.cross(p.push) + turn)
+    m[p.sb.to_u64()].vx = b.vx + p.imb * p.push.x
+    m[p.sb.to_u64()].vy = b.vy + p.imb * p.push.y
+    m[p.sb.to_u64()].w = b.w + p.iib * (rb.cross(p.push) + turn)
+}
+
+@inline(always)
+fn Pinned.solve(mut out: Pinned, mut m: [Motion], pace: Pace, firm: bool) {
+    let s = if firm { pace.joint } else { Soft {} }
+    let p = out
+    let a = m[p.sa.to_u64()]
+    let b = m[p.sb.to_u64()]
+    let qa = Rot { c: a.c, s: a.s }
+    let qb = Rot { c: b.c, s: b.s }
+    let wa = a.w
+    let wb = b.w
+    if p.driven {
+        let now = within(p.motor - p.turn_mass * (wb - wa - p.speed), -p.most, p.most)
+        wa -= p.iia * (now - p.motor)
+        wb += p.iib * (now - p.motor)
+        out.motor = now
+    }
+    if p.limited {
+        let turned = p.angle + qa.seen(qb).angle()
+        let low = stop_at(turned - p.lo, wb - wa, p.turn_mass, p.low, pace, firm)
+        wa -= p.iia * (low - p.low)
+        wb += p.iib * (low - p.low)
+        out.low = low
+        let high = stop_at(p.hi - turned, wa - wb, p.turn_mass, p.high, pace, firm)
+        wa += p.iia * (high - p.high)
+        wb -= p.iib * (high - p.high)
+        out.high = high
+    }
+    let ra = qa.apply(p.ra)
+    let rb = qb.apply(p.rb)
+    let gx = p.between.x + b.x - a.x + rb.x - ra.x
+    let gy = p.between.y + b.y - a.y + rb.y - ra.y
+    let vx = b.vx - wb * rb.y - a.vx + wa * ra.y + s.pull * gx
+    let vy = b.vy + wb * rb.x - a.vy - wa * ra.x + s.pull * gy
+    // What the two weigh against a push there, a 2 by 2 matrix, and its inverse.
+    let im = p.ima + p.imb
+    let k11 = im + p.iia * ra.y * ra.y + p.iib * rb.y * rb.y
+    let k12 = -p.iia * ra.x * ra.y - p.iib * rb.x * rb.y
+    let k22 = im + p.iia * ra.x * ra.x + p.iib * rb.x * rb.x
+    let det = k11 * k22 - k12 * k12
+    let one = if det > 0.0 { s.mass / det } else { 0.0 }
+    let add = vec(-one * (k22 * vx - k12 * vy) - s.keep * p.push.x, -one * (k11 * vy - k12 * vx) - s.keep * p.push.y)
+    out.push = p.push.add(add)
+    m[p.sa.to_u64()].vx = a.vx - p.ima * add.x
+    m[p.sa.to_u64()].vy = a.vy - p.ima * add.y
+    m[p.sa.to_u64()].w = wa - p.iia * ra.cross(add)
+    m[p.sb.to_u64()].vx = b.vx + p.imb * add.x
+    m[p.sb.to_u64()].vy = b.vy + p.imb * add.y
+    m[p.sb.to_u64()].w = wb + p.iib * rb.cross(add)
+}
+
+// ---- Four -----------------------------------------------------------------------------------------------------
+// The same sums in the same order as for one, so that it does not matter which way a pin goes.
+
+@inline(always)
+fn turned_arm(at: Far, x: F4, y: F4) -> (F4, F4) { (at.c.mul(x).sub(at.s.mul(y)), at.s.mul(x).add(at.c.mul(y))) }
+
+@inline(always)
+fn Quad.start(p: Quad, mut m: [Motion]) {
+    let e = gather(m, p.sa, p.sb)
+    let (a, b) = far(m, p.sa, p.sb)
+    let (rax, ray) = turned_arm(a, four(p.rax), four(p.ray))
+    let (rbx, rby) = turned_arm(b, four(p.rbx), four(p.rby))
+    let x = four(p.px)
+    let y = four(p.py)
+    let turn = four(p.motor).add(four(p.low)).sub(four(p.high))
+    let ima = four(p.ima)
+    let imb = four(p.imb)
+    scatter(mut m, p.sa, p.sb, Eight {
+        vax: e.vax.sub(ima.mul(x)), vay: e.vay.sub(ima.mul(y)), wa: e.wa.sub(four(p.iia).mul(rax.mul(y).sub(ray.mul(x)).add(turn))),
+        vbx: e.vbx.add(imb.mul(x)), vby: e.vby.add(imb.mul(y)), wb: e.wb.add(four(p.iib).mul(rbx.mul(y).sub(rby.mul(x)).add(turn))),
+    })
+}
+
+/// `stop_at` for four.
+@inline(always)
+fn stop_four(room: F4, v: F4, mass: F4, old: F4, pace: Pace, firm: bool) -> F4 {
+    let zero = all(0.0)
+    let clear = old.sub(mass.mul(v.add(room.mul(all(pace.per)))))
+    let s = pace.joint
+    let back = if firm { old.sub(mass.mul(all(s.mass)).mul(v.add(all(s.pull).mul(room)))).sub(all(s.keep).mul(old)) } else { old.sub(mass.mul(v)) }
+    room.over(zero, clear, back).max(zero)
+}
+
+@inline(always)
+fn Quad.solve(mut p: Quad, mut m: [Motion], pace: Pace, firm: bool) {
+    let s = if firm { pace.joint } else { Soft {} }
+    let zero = all(0.0)
+    let e = gather(m, p.sa, p.sb)
+    let (a, b) = far(m, p.sa, p.sb)
+    let ima = four(p.ima)
+    let iia = four(p.iia)
+    let imb = four(p.imb)
+    let iib = four(p.iib)
+    let wa = e.wa
+    let wb = e.wb
+    if p.turning {
+        let mass = four(p.turn_mass)
+        let old = four(p.motor)
+        let most = four(p.most)
+        let now = old.sub(mass.mul(wb.sub(wa).sub(four(p.speed)))).min(most).max(zero.sub(most))
+        wa = wa.sub(iia.mul(now.sub(old)))
+        wb = wb.add(iib.mul(now.sub(old)))
+        p.motor = now.lanes()
+        // The turn from one to the other. Only its angle is worked out one by one.
+        let c = a.c.mul(b.c).add(a.s.mul(b.s)).lanes()
+        let q = a.c.mul(b.s).sub(a.s.mul(b.c)).lanes()
+        let angle: [f32; 4] = [0.0; 4]
+        for l in 0..4u64 { angle[l] = Rot { c: c[l], s: q[l] }.angle() }
+        let turned = four(p.angle).add(four(angle))
+        let low_was = four(p.low)
+        let low = stop_four(turned.sub(four(p.lo)), wb.sub(wa), mass, low_was, pace, firm)
+        wa = wa.sub(iia.mul(low.sub(low_was)))
+        wb = wb.add(iib.mul(low.sub(low_was)))
+        p.low = low.lanes()
+        let high_was = four(p.high)
+        let high = stop_four(four(p.hi).sub(turned), wa.sub(wb), mass, high_was, pace, firm)
+        wa = wa.add(iia.mul(high.sub(high_was)))
+        wb = wb.sub(iib.mul(high.sub(high_was)))
+        p.high = high.lanes()
+    }
+    let (rax, ray) = turned_arm(a, four(p.rax), four(p.ray))
+    let (rbx, rby) = turned_arm(b, four(p.rbx), four(p.rby))
+    let gx = four(p.bx).add(b.x).sub(a.x).add(rbx).sub(rax)
+    let gy = four(p.by).add(b.y).sub(a.y).add(rby).sub(ray)
+    let pull = all(s.pull)
+    let vx = e.vbx.sub(wb.mul(rby)).sub(e.vax).add(wa.mul(ray)).add(pull.mul(gx))
+    let vy = e.vby.add(wb.mul(rbx)).sub(e.vay).sub(wa.mul(rax)).add(pull.mul(gy))
+    let im = ima.add(imb)
+    let k11 = im.add(iia.mul(ray).mul(ray)).add(iib.mul(rby).mul(rby))
+    let k12 = zero.sub(iia.mul(rax).mul(ray)).sub(iib.mul(rbx).mul(rby))
+    let k22 = im.add(iia.mul(rax).mul(rax)).add(iib.mul(rbx).mul(rbx))
+    let det = k11.mul(k22).sub(k12.mul(k12))
+    // A lane without a pin weighs nothing and divides by 1.
+    let one = det.over(zero, all(s.mass).div(det.over(zero, det, all(1.0))), zero)
+    let px = four(p.px)
+    let py = four(p.py)
+    let keep = all(s.keep)
+    let x = zero.sub(one.mul(k22.mul(vx).sub(k12.mul(vy)))).sub(keep.mul(px))
+    let y = zero.sub(one.mul(k11.mul(vy).sub(k12.mul(vx)))).sub(keep.mul(py))
+    p.px = px.add(x).lanes()
+    p.py = py.add(y).lanes()
+    scatter(mut m, p.sa, p.sb, Eight {
+        vax: e.vax.sub(ima.mul(x)), vay: e.vay.sub(ima.mul(y)), wa: wa.sub(iia.mul(rax.mul(y).sub(ray.mul(x)))),
+        vbx: e.vbx.add(imb.mul(x)), vby: e.vby.add(imb.mul(y)), wb: wb.add(iib.mul(rbx.mul(y).sub(rby.mul(x)))),
+    })
+}

@@ -1,0 +1,83 @@
+/// The five rooms. Each is 24 wide and 13 high.
+namespace game
+
+pub const ROOMS: u32 = 5
+
+/// How much a plate asks for. The hero weighs 22, a crate 36.
+const A_CRATE: f32 = 29.0
+const A_HERO: f32 = 14.0
+
+fn room(k: u32) -> Room fails { bp.Error } {
+    if k == 0 { weight()? } else if k == 1 { ledges()? } else if k == 2 { lift()? } else if k == 3 { bucket()? } else { chain()? }
+}
+
+fn v(x: f32, y: f32) -> bp.Vec2 { bp.vec(x, y) }
+
+/// Too light for the plate. The crate is not.
+fn weight() -> Room fails { bp.Error } {
+    let r = Room.new([
+        v(1.0, 1.0), v(11.0, 1.0), v(11.0, 0.5), v(13.4, 0.5), v(13.4, 1.0), v(23.0, 1.0), v(23.0, 12.0), v(18.6, 12.0), v(18.6, 3.4),
+        v(17.4, 3.4), v(17.4, 12.0), v(1.0, 12.0),
+    ], v(3.0, 1.5), v(21.2, 1.8))?
+    r.plate(11.0, 13.4, 1.0, A_CRATE)?
+    r.gate(v(18.0, 2.2), v(0.25, 1.2), v(0.0, 2.3), 1)?
+    r.crate(7.0, 1.0, 0.45, 2.0)?
+    r
+}
+
+/// The crate is up there. Jump through the boards, push it over the edge, drop back down.
+fn ledges() -> Room fails { bp.Error } {
+    let r = Room.new([
+        v(1.0, 1.0), v(12.9, 1.0), v(12.9, 0.5), v(15.4, 0.5), v(15.4, 1.0), v(23.0, 1.0), v(23.0, 12.0), v(16.6, 12.0), v(16.6, 3.4),
+        v(15.4, 3.4), v(15.4, 12.0), v(1.0, 12.0),
+    ], v(3.0, 1.5), v(20.6, 1.8))?
+    r.ledge(1.0, 6.0, 2.8)?
+    r.ledge(5.0, 9.0, 4.6)?
+    r.ledge(1.0, 5.4, 6.4)?
+    r.ledge(6.6, 12.8, 8.0)?
+    r.plate(12.9, 15.4, 1.0, A_CRATE)?
+    r.gate(v(16.0, 2.2), v(0.25, 1.2), v(0.0, 2.3), 1)?
+    r.crate(9.4, 8.0, 0.45, 2.0)?
+    r
+}
+
+/// The plate is upstairs, the crate is not.
+fn lift() -> Room fails { bp.Error } {
+    let r = Room.new([
+        v(1.0, 1.0), v(9.6, 1.0), v(9.6, 0.4), v(13.0, 0.4), v(13.0, 6.4), v(15.4, 6.4), v(15.4, 5.9), v(17.8, 5.9), v(17.8, 6.4),
+        v(23.0, 6.4), v(23.0, 12.0), v(20.0, 12.0), v(20.0, 8.8), v(18.8, 8.8), v(18.8, 12.0), v(1.0, 12.0),
+    ], v(2.6, 1.5), v(21.6, 7.2))?
+    r.lift(9.6, 13.0, 1.0, 6.4)?
+    r.plate(15.4, 17.8, 6.4, A_CRATE)?
+    r.gate(v(19.4, 7.6), v(0.25, 1.2), v(0.0, 2.3), 1)?
+    r.crate(6.0, 1.0, 0.45, 2.0)?
+    r
+}
+
+/// Put the bucket under the hopper, then let the balls out.
+fn bucket() -> Room fails { bp.Error } {
+    let r = Room.new([
+        v(1.0, 1.0), v(3.4, 1.0), v(3.4, 0.5), v(5.4, 0.5), v(5.4, 1.0), v(13.4, 1.0), v(13.4, 0.5), v(17.0, 0.5), v(17.0, 1.0), v(23.0, 1.0),
+        v(23.0, 12.0), v(20.4, 12.0), v(20.4, 3.4), v(19.2, 3.4), v(19.2, 12.0), v(17.2, 12.0), v(17.2, 5.4), v(16.0, 5.4), v(16.0, 12.0),
+        v(14.4, 12.0), v(14.4, 5.4), v(13.2, 5.4), v(13.2, 12.0), v(1.0, 12.0),
+    ], v(7.0, 1.5), v(21.7, 1.8))?
+    r.plate(3.4, 5.4, 1.0, A_HERO)?
+    r.plate(13.4, 17.0, 1.0, 62.0)?
+    r.gate(v(15.2, 5.6), v(0.95, 0.12), v(1.7, 0.0), 1)?
+    r.gate(v(19.8, 2.2), v(0.25, 1.2), v(0.0, 2.3), 2)?
+    r.cup(9.8, 1.0, 2.6, 1.5, 0.14, 0.7)?
+    for k in 0..14u32 { r.ball(14.85 + (k % 2).to_f32() * 0.62 + (k / 2 % 2).to_f32() * 0.06, 6.1 + (k / 2).to_f32() * 0.62, 0.29, 1.6)? }
+    r
+}
+
+/// The way is blocked. The ball is not on your side yet.
+fn chain() -> Room fails { bp.Error } {
+    let r = Room.new([
+        v(1.0, 1.0), v(8.0, 1.0), v(8.0, 0.5), v(10.0, 0.5), v(10.0, 1.0), v(17.4, 1.0), v(17.4, 0.4), v(20.4, 0.4), v(20.4, 1.0), v(23.0, 1.0),
+        v(23.0, 12.0), v(18.0, 12.0), v(18.0, 5.0), v(16.0, 5.0), v(16.0, 12.0), v(1.0, 12.0),
+    ], v(2.6, 1.5), v(21.9, 1.8))?
+    r.plate(8.0, 10.0, 1.0, A_HERO)?
+    r.wrecker(v(12.6, 12.0), v(4.6, 7.6), 9, 0.9, 1)?
+    for y in 0..4u32 { for x in 0..2u32 { r.crate(15.4 + x.to_f32() * 0.95, 1.0 + y.to_f32() * 0.92, 0.46, 3.0)? } }
+    r
+}

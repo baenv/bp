@@ -1,0 +1,459 @@
+/// What holds bodies together.
+namespace bp
+
+@inline fn good(x: f32) -> bool { x.is_finite() && x >= 0.0 }
+@inline fn Spring.ok(s: Spring) -> bool { good(s.hertz) && near(s.hertz) && good(s.damping) && near(s.damping) }
+@inline fn Range.ok(r: Range) -> bool { near(r.lo) && near(r.hi) && r.lo <= r.hi }
+@inline fn Motor.ok(m: Motor) -> bool { near(m.speed) && good(m.torque) }
+
+fn Hold.ok(h: Hold) -> bool {
+    match h {
+        .Pin { angle, motor } => {
+            let a = if angle is .Some(r) { r.ok() && r.lo >= -PI && r.hi <= PI } else { true }
+            let m = if motor is .Some(t) { t.ok() } else { true }
+            a && m
+        }
+        .Rod { length, spring } => good(length) && near(length) && (if spring is .Some(s) { s.ok() } else { true })
+        .Rope { length } => good(length) && near(length)
+        .Wheel { axis, spring, travel, motor } =>
+            axis.near() && axis.length() > 1.0e-6 && spring.ok() && travel.ok() && (if motor is .Some(t) { t.ok() } else { true })
+        .Slide { axis, travel, motor } =>
+            axis.near() && axis.length() > 1.0e-6 && (if travel is .Some(r) { r.ok() } else { true }) && (if motor is .Some(t) { t.ok() } else { true })
+    }
+}
+
+/// Joins `a` at `at_a` to `b` at `at_b`, both places in the world. For a pin they are normally the same place. Joined
+/// bodies stop colliding with each other unless `collide` is set.
+pub fn World.join(mut w: World, a: BodyId, at_a: Vec2, b: BodyId, at_b: Vec2, hold: Hold, collide: bool) -> JointId fails { Error } {
+    let i = w.find(a)?
+    let k = w.find(b)?
+    if i == k { fail Error.Gone }
+    if !at_a.near() || !at_b.near() || !hold.ok() { fail Error.BadNumber }
+    let ba = w.bodies[i]
+    let bb = w.bodies[k]
+    let kept = hold
+    if hold is .Wheel { axis, spring, travel, motor } {
+        kept = Hold.Wheel { axis: ba.rot.undo(axis.unit(vec(0.0, 1.0))), spring, travel, motor }
+    }
+    if hold is .Slide { axis, travel, motor } { kept = Hold.Slide { axis: ba.rot.undo(axis.unit(vec(0.0, 1.0))), travel, motor } }
+    let j = Joint {
+        alive: true, body_a: a.at, body_b: b.at, grip: .Hold { hold: kept }, collide, rest: ba.rot.seen(bb.rot),
+        at_a: Pose { at: ba.at, rot: ba.rot }.undo(at_a), at_b: Pose { at: bb.at, rot: bb.rot }.undo(at_b),
+    }
+    let id = w.tie_up(j)
+    if !collide {
+        let link = w.bodies[i].contacts
+        while link != NONE {
+            let c = w.contacts[(link >> 1).to_u64()]
+            let next = c.links[(link & 1).to_u64()].next
+            if c.body_a == b.at || c.body_b == b.at { w.drop_contact(link >> 1) }
+            link = next
+        }
+    }
+    id
+}
+
+/// Takes hold of a body at a place in the world and pulls it after a target, as a finger or a mouse does. `force` is the
+/// most it pulls with.
+pub fn World.grab(mut w: World, b: BodyId, at: Vec2, spring: Spring, force: f32) -> JointId fails { Error } {
+    let k = w.find(b)?
+    if !at.near() || !spring.ok() || !good(force) { fail Error.BadNumber }
+    let bb = w.bodies[k]
+    w.tie_up(Joint {
+        alive: true, body_b: b.at, grip: .Drag { target: at, spring, force }, at_b: Pose { at: bb.at, rot: bb.rot }.undo(at),
+    })
+}
+
+/// Moves the target of a `grab`.
+pub fn World.pull_to(mut w: World, id: JointId, target: Vec2) fails { Error } {
+    let i = w.find_joint(id)?
+    if !target.near() { fail Error.BadNumber }
+    if w.joints[i].grip is .Drag { target: old, spring, force } {
+        if old != target { w.rouse(w.joints[i].body_b.to_u64()) }
+        w.joints[i].grip = Grip.Drag { target, spring, force }
+    }
+}
+
+/// Changes the motor of a pin, a wheel or a slide; None lets it move freely. Setting what is already set wakes nobody, so a game
+/// may do it every step.
+pub fn World.drive(mut w: World, id: JointId, motor: Option<Motor>) fails { Error } {
+    let i = w.find_joint(id)?
+    if motor is .Some(m) { if !m.ok() { fail Error.BadNumber } }
+    let j = w.joints[i]
+    if j.grip is .Hold { hold } {
+        let now = match hold {
+            .Pin { angle, .. } => Hold.Pin { angle, motor }
+            .Wheel { axis, spring, travel, .. } => Hold.Wheel { axis, spring, travel, motor }
+            .Slide { axis, travel, .. } => Hold.Slide { axis, travel, motor }
+            .Rod { length, spring } => Hold.Rod { length, spring }
+            .Rope { length } => Hold.Rope { length }
+        }
+        if now == hold { return }
+        w.joints[i].grip = Grip.Hold { hold: now }
+        if j.body_a != NONE { w.rouse(j.body_a.to_u64()) }
+        w.rouse(j.body_b.to_u64())
+    }
+}
+
+pub fn World.has_joint(w: World, id: JointId) -> bool {
+    let i = id.at.to_u64()
+    i < w.joints.len() && w.joints[i].alive && w.joints[i].gen == id.gen
+}
+@inline
+fn World.find_joint(w: World, id: JointId) -> u64 fails { Error } {
+    if !w.has_joint(id) { fail Error.Gone }
+    id.at.to_u64()
+}
+
+/// Where a joint holds each body now, in the world. A grab gives its target first.
+pub fn World.anchors(w: World, id: JointId) -> (Vec2, Vec2) fails { Error } {
+    let j = w.joints[w.find_joint(id)?]
+    let b = w.bodies[j.body_b.to_u64()]
+    let on_b = Pose { at: b.at, rot: b.rot }.apply(j.at_b)
+    if j.grip is .Drag { target, .. } { return (target, on_b) }
+    let a = w.bodies[j.body_a.to_u64()]
+    (Pose { at: a.at, rot: a.rot }.apply(j.at_a), on_b)
+}
+
+/// The force the joint carried in the last step of `dt` seconds: break it when this is too much.
+pub fn World.strain(w: World, id: JointId, dt: f32) -> f32 fails { Error } {
+    let j = w.joints[w.find_joint(id)?]
+    let h = dt / w.settings.substeps.to_f32()
+    if h <= 0.0 { return 0.0 }
+    let along = j.low - j.high + j.bounce
+    // A pin's low and high are turning pushes and carry no weight.
+    if j.grip is .Hold { hold } {
+        if hold is .Pin { .. } { along = 0.0 }
+        if hold is .Slide { .. } { along = j.low - j.high + j.motor }
+    }
+    more(j.push.length(), size(along)) / h
+}
+
+/// Undoes a joint or lets go of a grab.
+pub fn World.cut(mut w: World, id: JointId) fails { Error } { w.drop_joint(w.find_joint(id)?.to_u32()) }
+
+fn World.tie_up(mut w: World, joint: Joint) -> JointId {
+    // Room for the step's own lists of joints is made here, so that a step never asks for any.
+    w.desk.room_for(w.joints.len() + 1, w.bodies.len() + 1)
+    let j = joint
+    let i = w.free_joint
+    if i == NONE {
+        i = w.joints.len().to_u32()
+        w.joints.push(j)
+    } else {
+        w.free_joint = w.joints[i.to_u64()].body_a
+        j.gen = w.joints[i.to_u64()].gen
+        w.joints[i.to_u64()] = j
+    }
+    for side in 0..2u32 {
+        let body = if side == 0 { j.body_a } else { j.body_b }
+        if body == NONE { continue }
+        let head = w.bodies[body.to_u64()].joints
+        let link = i * 2 + side
+        w.joints[i.to_u64()].links[side.to_u64()].next = head
+        if head != NONE { w.joints[(head >> 1).to_u64()].links[(head & 1).to_u64()].prev = link }
+        w.bodies[body.to_u64()].joints = link
+        w.rouse(body.to_u64())
+    }
+    JointId { at: i, gen: j.gen }
+}
+
+fn World.drop_joint(mut w: World, i: u32) {
+    let j = w.joints[i.to_u64()]
+    for side in 0..2u64 {
+        let body = if side == 0 { j.body_a } else { j.body_b }
+        if body == NONE { continue }
+        let l = j.links[side]
+        if l.prev == NONE { w.bodies[body.to_u64()].joints = l.next }
+        else { w.joints[(l.prev >> 1).to_u64()].links[(l.prev & 1).to_u64()].next = l.next }
+        if l.next != NONE { w.joints[(l.next >> 1).to_u64()].links[(l.next & 1).to_u64()].prev = l.prev }
+        w.rouse(body.to_u64())
+        // The two may collide again, so their shapes have to look for each other.
+        let s = w.bodies[body.to_u64()].shapes
+        while s != NONE { w.note_moved(s); s = w.parts[s.to_u64()].next }
+    }
+    w.joints[i.to_u64()] = Joint { gen: j.gen.wrapping_add(1), body_a: w.free_joint, grip: .Hold { hold: .Rope { length: 0.0 } } }
+    w.free_joint = i
+}
+
+// ---- Solving --------------------------------------------------------------------------------------------------
+
+/// Works out what stays the same for the whole step.
+fn World.ready_joints(mut w: World, mut d: Desk, h: f32) {
+    for i in 0..w.joints.len() {
+        let j = w.joints[i]
+        if !j.alive { continue }
+        let a = if j.body_a == NONE { Mass {} } else { w.bodies[j.body_a.to_u64()] }
+        let b = w.bodies[j.body_b.to_u64()]
+        if (a.slot == NONE || a.im == 0.0) && (b.slot == NONE || b.im == 0.0) { continue }
+        let n = Strain {
+            sa: if a.slot == NONE { 0 } else { a.slot.to_u64() + 1 }, sb: if b.slot == NONE { 0 } else { b.slot.to_u64() + 1 },
+            ima: a.im, iia: a.ii, imb: b.im, iib: b.ii,
+            ra: a.rot.apply(j.at_a.sub(a.inner)), rb: b.rot.apply(j.at_b.sub(b.inner)), between: b.center.sub(a.center),
+        }
+        // A push that no weight explains comes from a joint torn far beyond its length. Kept, it would feed on itself.
+        let kept = size(j.push.x) + size(j.push.y) + size(j.low) + size(j.high) + size(j.motor) + size(j.bounce)
+        if kept > 1.0e6 * w.settings.scale * (a.mass + b.mass) {
+            j.forget()
+            w.joints[i] = j
+        }
+        let turn = a.ii + b.ii
+        n.turn_mass = if turn > 0.0 { 1.0 / turn } else { 0.0 }
+        if j.grip is .Drag { target, .. } {
+            n.between = b.center.sub(target)
+            n.ra = Vec2 {}
+        }
+        if j.grip is .Hold { hold } {
+            if hold is .Pin { angle, motor } {
+                let p = Pinned {
+                    sa: n.sa.to_u32(), sb: n.sb.to_u32(), from: i.to_u32(), ima: n.ima, iia: n.iia, imb: n.imb, iib: n.iib,
+                    ra: n.ra, rb: n.rb, between: n.between, push: j.push, turn_mass: n.turn_mass,
+                }
+                // A range of a whole turn stops nothing.
+                if angle is .Some(range) && range.hi - range.lo < 2.0 * PI - 1.0e-3 {
+                    p.limited = true
+                    p.lo = range.lo
+                    p.hi = range.hi
+                    p.low = j.low
+                    p.high = j.high
+                    // Counted from the middle of the range, so that the jump from half a turn to minus half a turn lies
+                    // on the far side, where the joint never is.
+                    let middle = 0.5 * (range.lo + range.hi)
+                    p.angle = j.rest.seen(a.rot.seen(b.rot)).angle()
+                    if p.angle - middle > PI { p.angle -= 2.0 * PI }
+                    if p.angle - middle < -PI { p.angle += 2.0 * PI }
+                }
+                if motor is .Some(drive) {
+                    p.driven = true
+                    p.speed = drive.speed
+                    p.most = drive.torque * h
+                    p.motor = j.motor
+                }
+                d.tied.push(p)
+                continue
+            }
+            if hold is .Wheel { axis, .. } { n.axis = a.rot.apply(axis) }
+            if hold is .Slide { axis, .. } {
+                n.axis = a.rot.apply(axis)
+                n.turned = j.rest.seen(a.rot.seen(b.rot)).angle()
+            }
+        }
+        w.joints[i].now = n
+        d.joints.push(i.to_u32())
+    }
+    d.sort_pins()
+}
+
+/// The two bodies of a joint while it works on them.
+@derive(Copy)
+struct Two { a: Motion, b: Motion }
+
+@inline
+fn Two.push(t: Two, n: Strain, p: Vec2, ra: Vec2, rb: Vec2) -> Two {
+    let o = t
+    o.a.vx = t.a.vx - n.ima * p.x
+    o.a.vy = t.a.vy - n.ima * p.y
+    o.a.w = t.a.w - n.iia * ra.cross(p)
+    o.b.vx = t.b.vx + n.imb * p.x
+    o.b.vy = t.b.vy + n.imb * p.y
+    o.b.w = t.b.w + n.iib * rb.cross(p)
+    o
+}
+@inline
+fn Two.twist(t: Two, n: Strain, l: f32) -> Two {
+    let o = t
+    o.a.w = t.a.w - n.iia * l
+    o.b.w = t.b.w + n.iib * l
+    o
+}
+/// How fast the place on b leaves the place on a.
+@inline
+fn Two.parting(t: Two, ra: Vec2, rb: Vec2) -> Vec2 {
+    vec(t.b.vx - t.b.w * rb.y - t.a.vx + t.a.w * ra.y, t.b.vy + t.b.w * rb.x - t.a.vy - t.a.w * ra.x)
+}
+
+/// A one-way limit: `room` is what is left before it is reached, `v` how fast that shrinks when negative.
+@inline
+fn stop_at(room: f32, v: f32, mass: f32, old: f32, pace: Pace, firm: bool) -> f32 {
+    if room > 0.0 { return more(old - mass * (v + room * pace.per), 0.0) }
+    if firm { return more(old - mass * pace.joint.mass * (v + pace.joint.pull * room) - pace.joint.keep * old, 0.0) }
+    more(old - mass * v, 0.0)
+}
+
+fn Joint.forget(mut j: Joint) {
+    j.push = Vec2 {}
+    j.low = 0.0
+    j.high = 0.0
+    j.motor = 0.0
+    j.bounce = 0.0
+}
+
+fn Joint.start(j: Joint, mut m: [Motion]) {
+    let n = j.now
+    let t = Two { a: m[n.sa], b: m[n.sb] }
+    let ra = Rot { c: t.a.c, s: t.a.s }.apply(n.ra)
+    let rb = Rot { c: t.b.c, s: t.b.s }.apply(n.rb)
+    match j.grip {
+        .Drag { .. } => { t = t.push(n, j.push, ra, rb) }
+        .Hold { hold } => match hold {
+            .Pin { .. } => {}
+            .Rod { .. } | .Rope { .. } => {
+                let along = n.between.add(vec(t.b.x - t.a.x, t.b.y - t.a.y)).add(rb).sub(ra).unit(vec(0.0, 1.0))
+                t = t.push(n, along.scale(j.push.x - j.high), ra, rb)
+            }
+            .Wheel { .. } => {
+                let axis = Rot { c: t.a.c, s: t.a.s }.apply(n.axis)
+                let gap = n.between.add(vec(t.b.x - t.a.x, t.b.y - t.a.y)).add(rb).sub(ra)
+                t = t.push(n, axis.scale(j.bounce + j.low - j.high).plus(axis.left(), j.push.x), ra.add(gap), rb).twist(n, j.motor)
+            }
+            .Slide { .. } => {
+                let axis = Rot { c: t.a.c, s: t.a.s }.apply(n.axis)
+                let (arm, arm_b) = n.slide_arms(t)
+                t = t.push(n, axis.scale(j.motor + j.low - j.high).plus(axis.left(), j.push.x), arm, arm_b).twist(n, j.bounce)
+            }
+        }
+    }
+    m[n.sa] = t.a
+    m[n.sb] = t.b
+}
+
+fn Joint.solve(mut j: Joint, mut m: [Motion], pace: Pace, firm: bool) {
+    let n = j.now
+    let t = Two { a: m[n.sa], b: m[n.sb] }
+    let qa = Rot { c: t.a.c, s: t.a.s }
+    let qb = Rot { c: t.b.c, s: t.b.s }
+    let ra = qa.apply(n.ra)
+    let rb = qb.apply(n.rb)
+    let gap = n.between.add(vec(t.b.x - t.a.x, t.b.y - t.a.y)).add(rb).sub(ra)
+    match j.grip {
+        .Drag { spring, force, .. } => {
+            // A little drag on turning keeps a held body from spinning on.
+            let k = soft(0.5, 0.1, pace.h)
+            let hold = if n.iib > 0.0 { 1.0 / n.iib } else { 0.0 }
+            t = t.twist(n, -hold * k.mass * t.b.w)
+            let s = soft(spring.hertz, spring.damping, pace.h)
+            let p = j.place(t, gap, ra, rb, s)
+            let most = force * pace.h
+            let long = p.length()
+            if long > most { p = p.scale(most / long) }
+            t = t.push(n, p.sub(j.push), ra, rb)
+            j.push = p
+        }
+        .Hold { hold } => match hold {
+            .Pin { .. } => {}
+            .Rod { length, spring } => {
+                let axis = gap.unit(vec(0.0, 1.0))
+                let mass = n.pull_mass(axis, ra, rb)
+                let s = if spring is .Some(k) { soft(k.hertz, k.damping, pace.h) } else if firm { pace.joint } else { Soft {} }
+                let v = t.parting(ra, rb).dot(axis)
+                let now = j.push.x - mass * s.mass * (v + s.pull * (gap.dot(axis) - length)) - s.keep * j.push.x
+                t = t.push(n, axis.scale(now - j.push.x), ra, rb)
+                j.push.x = now
+            }
+            .Rope { length } => {
+                let axis = gap.unit(vec(0.0, 1.0))
+                let v = -t.parting(ra, rb).dot(axis)
+                let now = stop_at(length - gap.dot(axis), v, n.pull_mass(axis, ra, rb), j.high, pace, firm)
+                t = t.push(n, axis.scale(j.high - now), ra, rb)
+                j.high = now
+            }
+            .Wheel { spring, travel, motor, .. } => {
+                let axis = qa.apply(n.axis)
+                let arm = ra.add(gap)
+                if motor is .Some(drive) {
+                    let most = drive.torque * pace.h
+                    let now = within(j.motor - n.turn_mass * (t.b.w - t.a.w - drive.speed), -most, most)
+                    t = t.twist(n, now - j.motor)
+                    j.motor = now
+                } else { j.motor = 0.0 }
+                let mass = n.pull_mass(axis, arm, rb)
+                let off = gap.dot(axis)
+                if spring.hertz > 0.0 {
+                    let s = soft(spring.hertz, spring.damping, pace.h)
+                    let v = t.parting(arm, rb).dot(axis)
+                    let now = j.bounce - mass * s.mass * (v + s.pull * off) - s.keep * j.bounce
+                    t = t.push(n, axis.scale(now - j.bounce), arm, rb)
+                    j.bounce = now
+                }
+                let low = stop_at(off - travel.lo, t.parting(arm, rb).dot(axis), mass, j.low, pace, firm)
+                t = t.push(n, axis.scale(low - j.low), arm, rb)
+                j.low = low
+                let high = stop_at(travel.hi - off, -t.parting(arm, rb).dot(axis), mass, j.high, pace, firm)
+                t = t.push(n, axis.scale(j.high - high), arm, rb)
+                j.high = high
+                let side = axis.left()
+                let s = if firm { pace.joint } else { Soft {} }
+                let v = t.parting(arm, rb).dot(side)
+                let now = j.push.x - n.pull_mass(side, arm, rb) * s.mass * (v + s.pull * gap.dot(side)) - s.keep * j.push.x
+                t = t.push(n, side.scale(now - j.push.x), arm, rb)
+                j.push.x = now
+            }
+            .Slide { travel, motor, .. } => {
+                let axis = qa.apply(n.axis)
+                let (arm, arm_b) = n.slide_arms(t)
+                let mass = n.pull_mass(axis, arm, arm_b)
+                if motor is .Some(drive) {
+                    let most = drive.torque * pace.h
+                    let now = within(j.motor - mass * (t.parting(arm, arm_b).dot(axis) - drive.speed), -most, most)
+                    t = t.push(n, axis.scale(now - j.motor), arm, arm_b)
+                    j.motor = now
+                } else { j.motor = 0.0 }
+                if travel is .Some(range) {
+                    let off = gap.dot(axis)
+                    let low = stop_at(off - range.lo, t.parting(arm, arm_b).dot(axis), mass, j.low, pace, firm)
+                    t = t.push(n, axis.scale(low - j.low), arm, arm_b)
+                    j.low = low
+                    let high = stop_at(range.hi - off, -t.parting(arm, arm_b).dot(axis), mass, j.high, pace, firm)
+                    t = t.push(n, axis.scale(j.high - high), arm, arm_b)
+                    j.high = high
+                }
+                let s = if firm { pace.joint } else { Soft {} }
+                let out = if n.turn_mass > 0.0 { n.turned + qa.seen(qb).angle() } else { 0.0 }
+                let twist = -n.turn_mass * s.mass * (t.b.w - t.a.w + s.pull * out) - s.keep * j.bounce
+                t = t.twist(n, twist)
+                j.bounce = j.bounce + twist
+                let side = axis.left()
+                // How far off the line it would be there, were it true.
+                let off = gap.dot(side) - out * rb.sub(arm_b).cross(side)
+                let push = -n.pull_mass(side, arm, arm_b) * s.mass * (t.parting(arm, arm_b).dot(side) + s.pull * off) - s.keep * j.push.x
+                t = t.push(n, side.scale(push), arm, arm_b)
+                j.push.x = j.push.x + push
+            }
+        }
+    }
+    m[n.sa] = t.a
+    m[n.sb] = t.b
+}
+
+/// What the two bodies weigh against a pull along `axis`.
+@inline
+fn Strain.pull_mass(n: Strain, axis: Vec2, ra: Vec2, rb: Vec2) -> f32 {
+    let a = ra.cross(axis)
+    let b = rb.cross(axis)
+    let k = n.ima + n.imb + n.iia * a * a + n.iib * b * b
+    if k > 0.0 { 1.0 / k } else { 0.0 }
+}
+
+/// Where a slide pushes, seen from each middle. As it also stops all turning, it may push anywhere: here it takes the place
+/// between the two where a push turns both alike, and so never asks for a twist. Far away anchors do no harm this way.
+@inline
+fn Strain.slide_arms(n: Strain, t: Two) -> (Vec2, Vec2) {
+    let apart = n.between.add(vec(t.b.x - t.a.x, t.b.y - t.a.y))
+    (apart.scale(n.iib * n.turn_mass), apart.scale(-n.iia * n.turn_mass))
+}
+
+/// The whole push that keeps two places together.
+@inline
+fn Joint.place(j: Joint, t: Two, gap: Vec2, ra: Vec2, rb: Vec2, s: Soft) -> Vec2 {
+    let n = j.now
+    let v = t.parting(ra, rb).plus(gap, s.pull)
+    let im = n.ima + n.imb
+    let k11 = im + n.iia * ra.y * ra.y + n.iib * rb.y * rb.y
+    let k12 = -n.iia * ra.x * ra.y - n.iib * rb.x * rb.y
+    let k22 = im + n.iia * ra.x * ra.x + n.iib * rb.x * rb.x
+    let det = k11 * k22 - k12 * k12
+    let one = if det > 0.0 { 1.0 / det } else { 0.0 }
+    let x = one * (k22 * v.x - k12 * v.y)
+    let y = one * (k11 * v.y - k12 * v.x)
+    vec(j.push.x - s.mass * x - s.keep * j.push.x, j.push.y - s.mass * y - s.keep * j.push.y)
+}

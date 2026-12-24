@@ -1,0 +1,199 @@
+/// What must hold for any game: things rest, stand, stay in, stay whole, and go the same way twice.
+namespace bp
+
+fn floor_world(settings: Settings) -> (World, BodyId) fails { Error } {
+    let w = World.new(settings)
+    let g = w.add(Body { kind: .Fixed })?
+    w.attach(g, Shape.block_at(50.0, 1.0, Pose { at: vec(0.0, -1.0) })?, Skin {})?
+    (w, g)
+}
+fn World.crate(mut w: World, x: f32, y: f32, half: f32) -> BodyId fails { Error } {
+    let b = w.add(Body { at: vec(x, y) })?
+    w.attach(b, Shape.block(half, half)?, Skin {})?
+    b
+}
+fn World.run(mut w: World, steps: u32) { for _ in 0..steps { w.step(1.0 / 60.0) } }
+
+test "a box falls, lands and goes to sleep where it should" {
+    let (w, _) = floor_world(Settings {})?
+    let b = w.crate(0.0, 4.0, 0.5)?
+    w.run(240)
+    let p = w.pose(b)?
+    assert p.at.y > 0.49 && p.at.y < 0.505
+    assert w.is_asleep(b)?
+    assert w.count().awake == 0
+}
+
+test "a tower twelve high, built a little crooked, stands" {
+    let (w, _) = floor_world(Settings { sleep: false })?
+    let crates: Vec<BodyId> = []
+    for i in 0..12u32 { crates.push(w.crate(if i % 2 == 0 { 0.02 } else { -0.02 }, 0.5 + i.to_f32(), 0.5)?) }
+    w.run(600)
+    for i in 0..12u64 {
+        let p = w.pose(crates[i])?
+        assert p.at.x.abs() < 0.08
+        assert (p.at.y - 0.5 - i.to_f32()).abs() < 0.08
+        assert p.rot.s.abs() < 0.02
+    }
+}
+
+test "nothing leaves a room with thin walls, however fast it goes" {
+    let w = World.new(Settings { sleep: false })
+    let g = w.add(Body { kind: .Fixed })?
+    for k in 0..4u32 {
+        let q = Rot.of(k.to_f32() * 1.5707963)
+        w.attach(g, Shape.block_at(0.05, 10.05, Pose { at: vec(q.c * 10.0, q.s * 10.0), rot: q })?, Skin { bounce: 0.6 })?
+    }
+    let all: Vec<BodyId> = []
+    for i in 0..160u32 {
+        let q = Rot.of(i.to_f32() * 0.37)
+        let v = 60.0 + (i * 37 % 240).to_f32()
+        let b = w.add(Body { at: vec(-6.0 + (i % 16).to_f32() * 0.75, -5.0 + (i / 16).to_f32()), velocity: vec(q.c * v, q.s * v), spin: (i % 40).to_f32() - 20.0 })?
+        w.attach(b, if i % 2 == 0 { Shape.ball(0.08)? } else { Shape.block(0.12, 0.05)? }, Skin { bounce: 0.6 })?
+        all.push(b)
+    }
+    for _ in 0..120u32 {
+        w.step(1.0 / 60.0)
+        for b in all { let p = w.pose(b)?.at; assert p.x.abs() < 10.05 && p.y.abs() < 10.05 }
+    }
+}
+
+test "a bullet does not pass a thin thing that itself can move" {
+    let w = World.new(Settings { gravity: Vec2 {} })
+    let sheet = w.add(Body {})?
+    w.attach(sheet, Shape.block(0.02, 2.0)?, Skin { density: 50.0 })?
+    let shot = w.add(Body { at: vec(-5.0, 0.3), velocity: vec(400.0, 0.0), bullet: true })?
+    w.attach(shot, Shape.ball(0.05)?, Skin {})?
+    for _ in 0..30u32 { w.step(1.0 / 60.0); assert w.pose(shot)?.at.x < w.pose(sheet)?.at.x }
+}
+
+/// Speed in both ways and spin of everything that is free, as energy per mass, with height.
+fn World.energy(w: World, all: [BodyId]) -> f32 fails { Error } {
+    let e: f32 = 0.0
+    for b in all {
+        let v = w.velocity(b)?
+        let s = w.spin(b)?
+        e += w.mass(b)? * (0.5 * v.dot(v) + 10.0 * w.pose(b)?.at.y + 0.5 * 0.17 * s * s)
+    }
+    e
+}
+
+/// Contacts are a little soft: a pile pressed together by its landing gives back about a hundredth of its energy as it
+/// settles. It must never be more, and it must end at rest.
+test "a falling pile only loses energy, but for the hundredth its contacts give back" (seed: u64) {
+    let (w, _) = floor_world(Settings { sleep: false })?
+    let all: Vec<BodyId> = []
+    let d = seed.to_u32().wrapping_mul(7919u32).wrapping_add(17u32)
+    for i in 0..24u32 {
+        d = d.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        all.push(w.crate((i % 5).to_f32() * 1.1 + ((d >> 20) % 100).to_f32() * 0.0009, 1.0 + (i / 5).to_f32() * 1.2, 0.5)?)
+    }
+    let least = w.energy(all)?
+    for _ in 0..240u32 {
+        w.step(1.0 / 60.0)
+        let e = w.energy(all)?
+        assert e < least * 1.02
+        least = least.min(e)
+    }
+    for b in all { assert w.velocity(b)?.length() < 0.05 }
+}
+
+test "a clone stepped the same way ends the same, and one stepped another way does not" {
+    let (w, _) = floor_world(Settings {})?
+    for i in 0..20u32 { let _ = w.crate((i % 4).to_f32() * 0.9, 1.0 + (i / 4).to_f32() * 1.1, 0.5)? }
+    w.run(40)
+    let saved = w.clone()
+    let other = w.clone()
+    w.run(60)
+    saved.run(60)
+    assert w.checksum() == saved.checksum()
+    let shoved = other.crate(1.0, 9.0, 0.3)?
+    let _ = shoved
+    other.run(60)
+    assert w.checksum() != other.checksum()
+}
+
+test "with room made ahead no step asks for memory" {
+    let (w, g) = floor_world(Settings { sleep: false })?
+    w.reserve(64, 512)
+    let before = g
+    for i in 0..10u32 {
+        let b = w.add(Body { at: vec(i.to_f32() * 0.5 + 0.25, 8.0) })?
+        w.attach(b, Shape.block(0.25, 0.1)?, Skin {})?
+        let _ = w.join(before, vec(i.to_f32() * 0.5, 8.0), b, vec(i.to_f32() * 0.5, 8.0), .Pin { angle: .None, motor: .None }, false)?
+        before = b
+    }
+    for i in 0..30u32 { let _ = w.crate((i % 6).to_f32() * 1.05, 1.0 + (i / 6).to_f32() * 1.1, 0.5)? }
+    let from = std.perf.heap_allocs()
+    w.run(120)
+    assert std.perf.heap_allocs() == from
+}
+
+test "a hand on one body wakes it and what leans on it, and nothing else" {
+    let (w, _) = floor_world(Settings {})?
+    let low = w.crate(0.0, 0.5, 0.5)?
+    let high = w.crate(0.0, 1.5, 0.5)?
+    let far = w.crate(9.0, 0.5, 0.5)?
+    w.run(200)
+    assert w.is_asleep(low)? && w.is_asleep(high)? && w.is_asleep(far)?
+    w.knock(low, vec(3.0, 0.0), w.pose(low)?.at)?
+    w.run(2)
+    assert !w.is_asleep(low)? && !w.is_asleep(high)?
+    assert w.is_asleep(far)?
+}
+
+test "a box slides over the seams of a floor made of many pieces without a hitch" {
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    let points: Vec<Vec2> = []
+    for i in 0..60u32 { points.push(vec(i.to_f32() * 0.5 - 2.0, 0.0)) }
+    let _ = w.ground(g, points, false, Skin { friction: 0.0 })?
+    let b = w.add(Body { at: vec(0.0, 0.5), velocity: vec(8.0, 0.0) })?
+    w.attach(b, Shape.block(0.5, 0.5)?, Skin { friction: 0.0 })?
+    for _ in 0..120u32 {
+        w.step(1.0 / 60.0)
+        assert w.velocity(b)?.x > 7.99
+        assert w.pose(b)?.at.y < 0.52
+    }
+}
+
+test "ground is solid from above only" {
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    let _ = w.ground(g, [vec(-5.0, 0.0), vec(-1.0, 0.0), vec(1.0, 0.0), vec(5.0, 0.0)], false, Skin {})?
+    let up = w.add(Body { at: vec(0.0, -2.0), velocity: vec(0.0, 12.0) })?
+    w.attach(up, Shape.ball(0.3)?, Skin {})?
+    w.run(30)
+    assert w.pose(up)?.at.y > 0.5
+    w.run(240)
+    let y = w.pose(up)?.at.y
+    assert y > 0.28 && y < 0.32
+}
+
+test "touches begin once and end once, and a ghost touches without pushing" {
+    let (w, _) = floor_world(Settings {})?
+    let zone = w.add(Body { kind: .Fixed, at: vec(0.0, 3.0) })?
+    let ghost = w.attach(zone, Shape.block(2.0, 0.5)?, Skin { ghost: true })?
+    let b = w.crate(0.0, 6.0, 0.4)?
+    let inside: u32 = 0
+    let left: u32 = 0
+    let landed: u32 = 0
+    for _ in 0..150u32 {
+        w.step(1.0 / 60.0)
+        for t in w.touched() { if t.a == ghost || t.b == ghost { assert t.ghost; inside += 1 } else { landed += 1 } }
+        for t in w.parted() { if t.a == ghost || t.b == ghost { left += 1 } }
+    }
+    assert (inside, left, landed) == (1u32, 1u32, 1u32)
+    assert (w.pose(b)?.at.y - 0.4).abs() < 0.01
+}
+
+test "a hard landing is told with its place and speed" {
+    let (w, _) = floor_world(Settings {})?
+    let _ = w.crate(2.0, 5.5, 0.5)?
+    let hardest: f32 = 0.0
+    let x: f32 = 0.0
+    for _ in 0..90u32 { w.step(1.0 / 60.0); for b in w.blows() { if b.speed > hardest { hardest = b.speed; x = b.at.x } } }
+    // Falling 5 m at 10 m/s2 ends at 10 m/s.
+    assert (hardest - 10.0).abs() < 0.3
+    assert (x - 2.0).abs() < 0.6
+}

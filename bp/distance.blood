@@ -1,0 +1,169 @@
+/// How far apart two hulls are, and when a moving one arrives.
+namespace bp
+
+@derive(Copy)
+struct Gap {
+    /// Between the outlines without their round borders; 0 when they overlap.
+    far: f32
+    on_a: Vec2
+    on_b: Vec2
+    /// From a to b.
+    normal: Vec2
+}
+
+@derive(Copy)
+struct Vert { a: Vec2 = Vec2 {}, b: Vec2 = Vec2 {}, w: Vec2 = Vec2 {}, share: f32 = 0.0, ia: u64 = 0, ib: u64 = 0 }
+
+@inline
+fn Hull.farthest(h: Hull, d: Vec2) -> u64 {
+    let best: u64 = 0
+    let most = h.corner(0).dot(d)
+    for i in 1..h.n {
+        let k = h.corner(i).dot(d)
+        if k > most { most = k; best = i }
+    }
+    best
+}
+
+@inline
+fn vert(a: Hull, b: Hull, ia: u64, ib: u64) -> Vert {
+    let p = a.corner(ia)
+    let q = b.corner(ib)
+    Vert { a: p, b: q, w: q.sub(p), share: 1.0, ia, ib }
+}
+
+/// GJK: walks a triangle of corner differences toward the origin.
+fn gap_between(a: Hull, b: Hull) -> Gap {
+    let v: [Vert; 3] = [vert(a, b, 0, 0), Vert {}, Vert {}]
+    let n: u64 = 1
+    let normal = vec(0.0, 1.0)
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        if n == 2 { n = nearest_on_line(mut v) }
+        else if n == 3 { n = nearest_on_triangle(mut v) }
+        if n == 3 { return Gap { far: 0.0, on_a: v[0].a, on_b: v[0].a, normal } }
+        // The direction from the nearest place back to the origin.
+        let d = if n == 1 { v[0].w.neg() } else {
+            let e = v[1].w.sub(v[0].w)
+            if e.cross(v[0].w.neg()) > 0.0 { e.left() } else { e.right() }
+        }
+        if d.dot(d) < 1.0e-14 { return Gap { far: 0.0, on_a: v[0].a, on_b: v[0].a, normal } }
+        let ia = a.farthest(d.neg())
+        let ib = b.farthest(d)
+        let seen = false
+        for i in 0..n { if v[i].ia == ia && v[i].ib == ib { seen = true } }
+        if seen || rounds == 24 { break }
+        v[n] = vert(a, b, ia, ib)
+        n += 1
+    }
+    let on_a = Vec2 {}
+    let on_b = Vec2 {}
+    for i in 0..n {
+        on_a = on_a.plus(v[i].a, v[i].share)
+        on_b = on_b.plus(v[i].b, v[i].share)
+    }
+    let d = on_b.sub(on_a)
+    Gap { far: d.length(), on_a, on_b, normal: d.unit(normal) }
+}
+
+fn nearest_on_line(mut v: [Vert; 3]) -> u64 {
+    let e = v[1].w.sub(v[0].w)
+    let u1 = v[1].w.dot(e)
+    let u0 = -v[0].w.dot(e)
+    if u0 <= 0.0 { v[0].share = 1.0; return 1 }
+    if u1 <= 0.0 { v[0] = v[1]; v[0].share = 1.0; return 1 }
+    let k = 1.0 / (u0 + u1)
+    v[0].share = u1 * k
+    v[1].share = u0 * k
+    2
+}
+
+fn nearest_on_triangle(mut v: [Vert; 3]) -> u64 {
+    let w0 = v[0].w
+    let w1 = v[1].w
+    let w2 = v[2].w
+    let e01 = w1.sub(w0)
+    let e02 = w2.sub(w0)
+    let e12 = w2.sub(w1)
+    let a01 = w1.dot(e01)
+    let b01 = -w0.dot(e01)
+    let a02 = w2.dot(e02)
+    let b02 = -w0.dot(e02)
+    let a12 = w2.dot(e12)
+    let b12 = -w1.dot(e12)
+    let turn = e01.cross(e02)
+    let in0 = turn * w1.cross(w2)
+    let in1 = turn * w2.cross(w0)
+    let in2 = turn * w0.cross(w1)
+    if b01 <= 0.0 && b02 <= 0.0 { v[0].share = 1.0; return 1 }
+    if a01 > 0.0 && b01 > 0.0 && in2 <= 0.0 {
+        let k = 1.0 / (a01 + b01)
+        v[0].share = a01 * k
+        v[1].share = b01 * k
+        return 2
+    }
+    if a02 > 0.0 && b02 > 0.0 && in1 <= 0.0 {
+        let k = 1.0 / (a02 + b02)
+        v[0].share = a02 * k
+        v[1] = v[2]
+        v[1].share = b02 * k
+        return 2
+    }
+    if a01 <= 0.0 && b12 <= 0.0 { v[0] = v[1]; v[0].share = 1.0; return 1 }
+    if a02 <= 0.0 && a12 <= 0.0 { v[0] = v[2]; v[0].share = 1.0; return 1 }
+    if a12 > 0.0 && b12 > 0.0 && in0 <= 0.0 {
+        let k = 1.0 / (a12 + b12)
+        v[0] = v[2]
+        v[0].share = b12 * k
+        v[1].share = a12 * k
+        return 2
+    }
+    3
+}
+
+/// A hull on its way: it turns around `center`, which goes from `from` to `to`.
+@derive(Copy)
+struct Path { from: Vec2, to: Vec2, turn0: Rot, turn1: Rot, center: Vec2 }
+
+@inline
+fn Path.at(p: Path, t: f32) -> Pose {
+    let rot = p.turn0.toward(p.turn1, t)
+    Pose { at: p.from.lerp(p.to, t).sub(rot.apply(p.center)), rot }
+}
+
+@derive(Copy, Eq)
+enum Arrival {
+    Clear
+    /// They were closer than asked from the start.
+    Close
+    /// The share of the way gone, and which way `still` pushes there.
+    At { t: f32, normal: Vec2 }
+}
+
+/// When `moving` comes within `keep` of `still`. Each step goes as far as is safe whatever the hull does.
+fn arrive(still: Hull, moving: Hull, path: Path, keep: f32) -> Arrival {
+    let way = path.to.sub(path.from)
+    // The fastest any corner turns: the tangent of half the turn, twice, times its distance from the centre.
+    let c = path.turn0.c * path.turn1.c + path.turn0.s * path.turn1.s
+    let s = size(path.turn0.c * path.turn1.s - path.turn0.s * path.turn1.c)
+    let turn = 2.0 * s / more(1.0 + c, 0.1)
+    let arm: f32 = 0.0
+    for i in 0..moving.n { arm = more(arm, moving.corner(i).sub(path.center).length()) }
+    let spin = turn * arm
+    let borders = still.radius + moving.radius
+    let t: f32 = 0.0
+    for round in 0..40u64 {
+        let g = gap_between(still, moving.placed(path.at(t)))
+        let left = g.far - borders - keep
+        if left <= 0.1 * keep {
+            if round == 0 { return .Close }
+            return .At { t, normal: g.normal }
+        }
+        let speed = spin - way.dot(g.normal)
+        if speed <= 0.0 { return .Clear }
+        t += left / speed
+        if t >= 1.0 { return .Clear }
+    }
+    .At { t, normal: gap_between(still, moving.placed(path.at(t))).normal }
+}

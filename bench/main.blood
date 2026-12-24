@@ -1,0 +1,68 @@
+namespace bench
+
+priv struct Run { scene: scenes.Scene, size: u32, steps: u32, name: str }
+
+/// What is timed: big enough to matter, long enough to settle.
+fn runs() -> Vec<Run> {
+    [
+        Run { scene: .Pyramid, size: 60, steps: 300, name: "pyramid" },
+        Run { scene: .Heap, size: 4000, steps: 600, name: "heap" },
+        Run { scene: .Tower, size: 20, steps: 600, name: "tower" },
+        Run { scene: .Bridge, size: 10, steps: 600, name: "bridge" },
+        Run { scene: .Dolls, size: 64, steps: 600, name: "dolls" },
+        Run { scene: .Wrecker, size: 24, steps: 600, name: "wrecker" },
+        Run { scene: .Bullets, size: 1000, steps: 300, name: "bullets" },
+        Run { scene: .Grid, size: 40, steps: 300, name: "grid" },
+    ]
+}
+
+/// `bench` times every scene; `bench export DIR` writes them; `bench NAME [RUNS]` runs one.
+///
+/// Columns: name, mean and worst microseconds of a step, bodies, touching contacts, lowest and highest body, the widest
+/// one from the middle, checksum.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bp.Error } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "export" {
+        std.sys.Fs.make_dir_all(args[1])?
+        for r in runs() {
+            let bytes = std.bytes.Bytes.new()
+            for x in r.scene.script(r.size).ops { bytes.push_u32_le(x.to_bits()) }
+            std.sys.Fs.write("${args[1]}/${r.name}.${r.steps}.f32", std.bytes.Bytes.into_vec(move bytes))?
+        }
+        return
+    }
+    let from: u64 = 0
+    let times: u64 = if args.len() > 1 { (std.bytes.parse_u64(std.bytes.of_str(args[1]), 10, mut from) catch { _ => 5 }) } else { 5 }
+    for r in runs() {
+        if args.len() > 0 && args[0] != "all" && args[0] != r.name { continue }
+        let script = r.scene.script(r.size)
+        // Every run does the same work, so the least time of a step is the step without the rest of the machine.
+        let least: Vec<u64> = []
+        let w = bp.World.new(bp.Settings { sleep: false })
+        for run in 0..times {
+            w = bp.World.new(bp.Settings { sleep: false })
+            scenes.build(script.ops, mut w)?
+            for k in 0..r.steps.to_u64() {
+                let t = std.perf.now_ns()
+                w.step(1.0 / 60.0)
+                let took = std.perf.now_ns() - t
+                if run == 0 { least.push(took) } else { least[k] = std.num.min(least[k], took) }
+            }
+        }
+        let total: u64 = 0
+        let worst: u64 = 0
+        for t in least { total += t; worst = std.num.max(worst, t) }
+        let low: f32 = 1.0e9
+        let high: f32 = -1.0e9
+        let wide: f32 = 0.0
+        w.each { _, p =>
+            let at = p.at
+            low = low.min(at.y)
+            high = high.max(at.y)
+            wide = wide.max(at.x.abs())
+        }
+        let c = w.count()
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "${r.name} ${total / r.steps.to_u64() / 1000} ${worst / 1000} ${c.bodies} ${c.touching} ${low} ${high} ${wide} ${w.checksum()}\n"))?
+    }
+}

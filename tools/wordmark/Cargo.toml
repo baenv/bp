@@ -1,0 +1,9 @@
+[package]
+name = "wordmark"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ttf-parser = "0.25.1"
+wuff = "0.2.10"

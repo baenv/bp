@@ -1,0 +1,9 @@
+/// `play`: the demo and the timing page, exported as `play_*`.
+Package {
+    name: "play"
+    src: "."
+    entry: "play.root"
+    deps: [Dep { name: "bp" }, Dep { name: "scenes" }]
+    caps: []
+    ffi: Ffi { symbols: ["play_*"] }
+}

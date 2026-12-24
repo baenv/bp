@@ -1,0 +1,322 @@
+/// Odd shapes, odd numbers and odd moments: each of these went wrong once.
+namespace bp
+
+const DT: f32 = 1.0 / 60.0
+
+fn World.log(mut w: World, x: f32, y: f32, speed: f32) -> BodyId fails { Error } {
+    let b = w.add(Body { at: vec(x, y), velocity: vec(speed, 0.0) })?
+    w.attach(b, Shape.capsule(vec(-0.5, 0.0), vec(0.5, 0.0), 0.2)?, Skin { friction: 0.1 })?
+    b
+}
+
+test "logs in one line touch only when their ends meet" {
+    let (w, _) = floor_world(Settings {})?
+    let a = w.log(0.0, 0.2, 4.0)?
+    let b = w.log(2.5, 0.2, 0.0)?
+    let met = false
+    for _ in 0..120u32 {
+        w.step(DT)
+        let gap = w.pose(b)?.at.x - w.pose(a)?.at.x - 1.4
+        for t in w.touched() { if w.owner(t.a)? != w.owner(t.b)? && w.owner(t.a)? == a && w.owner(t.b)? == b { met = true; assert gap < 0.1 } }
+        assert gap > -0.05
+        assert w.pose(a)?.at.y < 0.21 && w.pose(b)?.at.y < 0.21
+    }
+    assert w.pose(b)?.at.x > 2.55
+    let _ = met
+}
+
+test "a capsule ends where it ends" {
+    let s = Shape.capsule(vec(-0.5, 0.0), vec(0.5, 0.0), 0.2)?
+    assert s.holds(vec(0.69, 0.0)) && !s.holds(vec(0.71, 0.0)) && !s.holds(vec(50.0, 0.0)) && !s.holds(vec(-0.75, 0.0))
+    let w = World.new(Settings { gravity: Vec2 {} })
+    w.log(0.0, 0.0, 0.0)?
+    let b = w.ball(1.0, 0.0)?
+    w.run(30)
+    assert w.pose(b)?.at == vec(1.0, 0.0)
+}
+
+test "a flap opens to half a turn and rests there" {
+    let w = World.new(Settings { sleep: false })
+    let g = w.add(Body { kind: .Fixed })?
+    let b = w.add(Body { at: vec(0.5, 0.0) })?
+    w.attach(b, Shape.block(0.5, 0.05)?, Skin {})?
+    w.join(g, Vec2 {}, b, Vec2 {}, .Pin { angle: .Some(Range { lo: 0.0, hi: PI }), motor: .None }, false)?
+    w.place(b, vec(-0.05, 0.5), 1.6707963)?
+    let most: f32 = 0.0
+    for _ in 0..240u32 { w.step(DT); most = more(most, size(w.spin(b)?)) }
+    assert most < 12.0
+    assert w.pose(b)?.at.x < -0.49 && size(w.pose(b)?.at.y) < 0.01
+}
+
+test "taking a shape off a resting body does not move it" {
+    let (w, _) = floor_world(Settings { sleep: false })?
+    let b = w.crate(0.0, 0.5, 0.5)?
+    let hat = w.attach(b, Shape.block_at(0.5, 0.5, Pose { at: vec(0.0, 2.0) })?, Skin { density: 5.0 })?
+    w.run(120)
+    let before = w.pose(b)?.at
+    w.detach(hat)?
+    for _ in 0..60u32 {
+        w.step(DT)
+        assert w.pose(b)?.at.sub(before).length() < 0.01
+    }
+}
+
+test "every touch that begins also ends, whatever ends it" {
+    for how in 0..3u32 {
+        let (w, g) = floor_world(Settings {})?
+        let zone = w.attach(g, Shape.block_at(2.0, 1.0, Pose { at: vec(0.0, 1.0) })?, Skin { ghost: true })?
+        let a = w.crate(0.0, 0.5, 0.5)?
+        let b = w.crate(0.0, 1.5, 0.5)?
+        let open: i64 = 0
+        for i in 0..40u32 {
+            w.step(DT)
+            open += w.touched().len().to_i64() - w.parted().len().to_i64()
+            if i == 20 {
+                assert open == 4
+                if how == 0 { w.remove(b)? }
+                else if how == 1 { w.detach(zone)? }
+                else { w.join(a, vec(0.0, 1.0), b, vec(0.0, 1.0), PIN, false)? }
+            }
+        }
+        assert open == (if how == 2 { 3i64 } else { 2i64 })
+    }
+}
+
+test "no number a call accepts breaks the world" {
+    let (w, _) = floor_world(Settings { gravity: vec(0.0, 0.0f32 / 0.0) })?
+    let b = w.crate(0.0, 0.5, 0.5)?
+    let beside = w.crate(1.0, 0.5, 0.5)?
+    let c = w.crate(5.0, 3.0, 0.5)?
+    w.push(b, vec(3.0e38, 0.0))?
+    let refused = false
+    w.push(b, vec(3.0e38, 0.0)) catch { _ => { refused = true } }
+    assert refused
+    w.set_velocity(c, vec(-1.0e25, 1.0e30))?
+    w.set_spin(c, 1.0e30)?
+    w.twist(beside, 1.0e38)?
+    w.grab(c, vec(5.0, 3.0), Spring { hertz: 1.0e6, damping: 0.0 }, 3.0e38)?
+    w.join(b, vec(0.0, 0.5), beside, vec(1.0, 0.5), .Rope { length: 0.0 }, false)?
+    w.settings.substeps = 0
+    for _ in 0..120u32 {
+        w.step(DT)
+        for id in [b, beside, c] {
+            assert w.pose(id)?.at.is_finite() && w.velocity(id)?.length() < 401.0
+        }
+    }
+    w.step(1.0e30)
+    assert w.pose(b)?.at.is_finite()
+    refused = false
+    w.grab(c, vec(5.0, 3.0), Spring { hertz: 1.0e22 }, 1.0) catch { _ => { refused = true; JointId.from_bits(0) } }
+    assert refused
+}
+
+test "a wall marked bullet still stops things" {
+    for kind in [Kind.Fixed, Kind.Driven] {
+        let w = World.new(Settings { gravity: Vec2 {} })
+        let g = w.add(Body { kind, bullet: true })?
+        w.attach(g, Shape.block(0.05, 5.0)?, Skin {})?
+        let b = w.add(Body { at: vec(-3.0, 0.0), velocity: vec(200.0, 0.0), bullet: true })?
+        w.attach(b, Shape.ball(0.1)?, Skin {})?
+        w.run(10)
+        assert w.pose(b)?.at.x < 0.0
+    }
+}
+
+test "rays do not slip through corners, joins or far away" (seed: u64) {
+    let d = Dice { state: seed.to_u32().wrapping_mul(7919u32) + 5 }
+    for _ in 0..500u32 {
+        let w = World.new(Settings {})
+        let g = w.add(Body { kind: .Fixed, at: vec(d.roll(-20.0, 20.0), d.roll(-20.0, 20.0)), angle: d.roll(-3.0, 3.0) })?
+        let half = vec(d.roll(0.3, 2.0), d.roll(0.3, 2.0))
+        w.attach(g, Shape.block(half.x, half.y)?, Skin {})?
+        let p = w.pose(g)?
+        let c = p.apply(half)
+        let far = c.sub(p.at)
+        assert w.ray(c.plus(far, 3.0), p.at.sub(far), Seek {}).is_some()
+    }
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    let points: Vec<Vec2> = []
+    for i in 0..100u32 { points.push(vec(i.to_f32() * 0.7, d.roll(-0.3, 0.3))) }
+    w.ground(g, points, false, Skin {})?
+    for i in 1..99u64 {
+        for _ in 0..5u32 {
+            let from = points[i].add(vec(d.roll(-3.0, 3.0), 6.0))
+            assert w.ray(from, from.lerp(points[i], 1.7), Seek {}).is_some()
+        }
+    }
+    let v = World.new(Settings {})
+    let o = v.add(Body { kind: .Fixed })?
+    v.attach(o, Shape.ball(0.1)?, Skin {})?
+    for _ in 0..200u32 {
+        let q = Rot.of(d.roll(-3.0, 3.0))
+        let off = d.roll(-0.09, 0.09)
+        assert v.ray(q.apply(vec(-1000.0, off)), q.apply(vec(1.0, off)), Seek {}).is_some()
+        off = off + 0.2
+        assert v.ray(q.apply(vec(-1000.0, off)), q.apply(vec(1.0, off)), Seek {}).is_none()
+    }
+}
+
+test "a lift reports the zones it passes" {
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    w.attach(g, Shape.block(1.0, 1.0)?, Skin { ghost: true })?
+    let b = w.add(Body { kind: .Driven, at: vec(-3.0, 0.0), velocity: vec(3.0, 0.0) })?
+    w.attach(b, Shape.ball(0.3)?, Skin {})?
+    let began: u64 = 0
+    let ended: u64 = 0
+    for _ in 0..120u32 { w.step(DT); began += w.touched().len(); ended += w.parted().len() }
+    assert began == 1 && ended == 1
+}
+
+test "ground ends where the next piece was taken away" {
+    let bites: [f32; 2] = [9.0, 9.0]
+    for k in 0..2u64 {
+        let w = World.new(Settings { sleep: false })
+        let g = w.add(Body { kind: .Fixed })?
+        let points: Vec<Vec2> = [vec(-5.0, 0.0), vec(0.0, 0.0)]
+        if k == 1 { points.push(vec(5.0, 0.0)) }
+        let ids = w.ground(g, points, false, Skin {})?
+        if k == 1 { w.detach(ids[1])? }
+        let b = w.add(Body { at: vec(-0.3, 0.5), velocity: vec(0.5, 0.0) })?
+        w.attach(b, Shape.ball(0.5)?, Skin {})?
+        for _ in 0..90u32 {
+            w.step(DT)
+            let p = w.pose(b)?.at
+            if p.y > 0.0 { bites[k] = less(bites[k], if p.x > 0.0 { p.length() } else { p.y }) }
+        }
+    }
+    assert bites[0] > 0.49 && bites[0] == bites[1]
+}
+
+test "a shape far from its body's origin keeps its weight against turning" {
+    let spins: Vec<f32> = []
+    for off in [0.0f32, 1000.0] {
+        let w = World.new(Settings { gravity: Vec2 {} })
+        let b = w.add(Body {})?
+        w.attach(b, Shape.ball_at(vec(off, 0.0), 0.1)?, Skin {})?
+        w.twist(b, 0.01)?
+        w.step(DT)
+        spins.push(w.spin(b)?)
+    }
+    assert size(spins[0] - spins[1]) < 0.001
+}
+
+test "a spring of 0 hertz pulls nothing, and what is upright does not turn" {
+    let w = World.new(Settings { sleep: false })
+    let g = w.add(Body { kind: .Fixed })?
+    let b = w.ball(0.0, -1.0)?
+    w.join(g, Vec2 {}, b, vec(0.0, -1.0), .Rod { length: 1.0, spring: .Some(Spring { hertz: 0.0 }) }, false)?
+    let c = w.add(Body { upright: true, spin: 3.0 })?
+    w.attach(c, Shape.block(0.5, 0.5)?, Skin {})?
+    w.run(60)
+    assert w.pose(b)?.at.y < -5.0
+    assert w.pose(c)?.rot == Rot {}
+}
+
+/// Everything the lists inside a world must agree on between steps.
+fn World.is_sound(w: World) {
+    for k in 0..w.awake.len() { assert w.bodies[w.awake[k].to_u64()].slot == k.to_u32() && w.bodies[w.awake[k].to_u64()].alive }
+    for k in 0..w.active.len() { assert w.contacts[w.active[k].to_u64()].slot == k.to_u32() && w.contacts[w.active[k].to_u64()].a != NONE }
+    let live: u64 = 0
+    for c in w.contacts {
+        if c.a == NONE { continue }
+        live += 1
+        assert w.parts[c.a.to_u64()].alive && w.parts[c.b.to_u64()].alive
+        assert w.parts[c.a.to_u64()].body == c.body_a && w.parts[c.b.to_u64()].body == c.body_b
+        assert !w.jointed(c.body_a, c.body_b)
+    }
+    assert live == w.pairs.count
+    let linked: u64 = 0
+    let hung: u64 = 0
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.alive { continue }
+        assert b.at.is_finite() && b.v.is_finite() && b.w.is_finite()
+        let l = b.contacts
+        let prev = NONE
+        while l != NONE {
+            let c = w.contacts[(l >> 1).to_u64()]
+            assert (if (l & 1) == 0 { c.body_a } else { c.body_b }).to_u64() == i && c.links[(l & 1).to_u64()].prev == prev
+            prev = l
+            l = c.links[(l & 1).to_u64()].next
+            linked += 1
+        }
+        l = b.joints
+        while l != NONE {
+            let j = w.joints[(l >> 1).to_u64()]
+            assert j.alive && j.push.is_finite()
+            l = j.links[(l & 1).to_u64()].next
+        }
+        let s = b.shapes
+        while s != NONE { hung += 1; assert w.parts[s.to_u64()].body.to_u64() == i; s = w.parts[s.to_u64()].next }
+    }
+    assert linked == live * 2
+    let parts: u64 = 0
+    for p in w.parts { if p.alive { parts += 1 } }
+    assert parts == hung
+}
+
+fn pick<T: Copy>(mut d: Dice, from: [T]) -> T { from[(d.roll(0.0, 0.999) * from.len().to_f32()).to_u64()] }
+
+/// Adds, hangs, joins, cuts, moves and removes at random for a while. With `wild`, joints may span any distance.
+fn meddle(seed: u32, wild: bool) fails { Error } {
+    let d = Dice { state: seed.wrapping_mul(7919u32) + 11 }
+    let w = World.new(Settings {})
+    let g = w.add(Body { kind: .Fixed })?
+    w.ground(g, [vec(-12.0, 3.0), vec(-10.0, 0.0), vec(0.0, 0.0), vec(4.0, 0.5), vec(10.0, 0.0), vec(12.0, 3.0)], false, Skin {})?
+    let bodies: Vec<BodyId> = [g]
+    let shapes: Vec<ShapeId> = []
+    let joints: Vec<JointId> = []
+    for i in 0..500u32 {
+        for _ in 0..2u32 {
+            let what = d.roll(0.0, 1.0)
+            let any = pick(mut d, bodies)
+            let two = pick(mut d, bodies)
+            let at = vec(d.roll(-9.0, 9.0), d.roll(0.5, 6.0))
+            let k = d.roll(0.0, 1.0)
+            if !w.has(any) || !w.has(two) || what < 0.1 {
+                let kind: Kind = if k < 0.12 { .Fixed } else if k < 0.25 { .Driven } else { .Free }
+                if bodies.len() < 60 { bodies.push(w.add(Body { kind, at, angle: d.roll(-3.0, 3.0), bullet: k > 0.9 })?) }
+            } else if what < 0.25 {
+                let to = vec(d.roll(-0.5, 0.5), d.roll(-0.5, 0.5))
+                let s = if k < 0.3 { Shape.ball_at(to, d.roll(0.1, 0.5))? }
+                    else if k < 0.6 { Shape.block_at(d.roll(0.1, 0.6), d.roll(0.1, 0.6), Pose { at: to })? }
+                    else { Shape.capsule(to, to.neg(), 0.15)? }
+                shapes.push(w.attach(any, s, Skin { ghost: k > 0.93, one_way: k > 0.4 && k < 0.6, bounce: if k < 0.1 { 0.8 } else { 0.0 } })?)
+            } else if what < 0.265 { if any != g { w.remove(any)? } }
+            else if what < 0.28 && !shapes.is_empty() { w.detach(pick(mut d, shapes)) catch { _ => {} } }
+            else if what < 0.31 && any != two && (wild || w.pose(any)?.at.sub(w.pose(two)?.at).length() < 3.0) {
+                let hold: Hold = if k < 0.4 { PIN } else if k < 0.6 { .Rope { length: 2.0 } }
+                    else if k < 0.7 { .Rod { length: 1.0, spring: .Some(Spring { hertz: 3.0 }) } }
+                    else if k < 0.85 { .Slide { axis: vec(1.0, 1.0), travel: .Some(Range { lo: -0.5, hi: 1.5 }), motor: if k < 0.8 { .Some(Motor { speed: 1.0, torque: 30.0 }) } else { .None } } }
+                    else { .Wheel { axis: vec(0.0, 1.0), spring: Spring { hertz: 4.0 }, travel: Range { lo: -0.3, hi: 0.3 }, motor: .Some(Motor { speed: 3.0, torque: 5.0 }) } }
+                let p = w.pose(any)?.at
+                joints.push(w.join(any, p, two, if k < 0.4 { p } else { w.pose(two)?.at }, hold, k > 0.5)?)
+            } else if what < 0.33 && !joints.is_empty() { w.cut(pick(mut d, joints)) catch { _ => {} } }
+            else if what < 0.34 && any != g { w.place(any, at, d.roll(-3.0, 3.0))? }
+            else if what < 0.37 { w.set_velocity(any, vec(d.roll(-3.0, 3.0), 0.0))? }
+            else if what < 0.39 { w.sink(any)? }
+        }
+        if !wild { for b in bodies { if w.has(b) { if w.pose(b)?.at.y < -6.0 { w.remove(b)? } } } }
+        for _ in 0..(if i % 200 > 120 { 3u32 } else { 1u32 }) { w.step(DT) }
+        w.is_sound()
+        if i % 100 == 50 {
+            let copy = w.clone()
+            let bytes = w.to_bytes()
+            let same = World.from_bytes(bytes)?
+            for _ in 0..20u32 { copy.step(DT); same.step(DT) }
+            assert copy.checksum() == same.checksum()
+            // Bytes with a hole in them make no world, or one that can be stepped.
+            for _ in 0..6u32 {
+                let bad = bytes.clone()
+                for _ in 0..1 + d.roll(0.0, 3.0).to_u32() { bad[(d.roll(0.0, 0.9999) * bad.len().to_f32()).to_u64()] = d.roll(0.0, 255.9).to_u8() }
+                let other = World.from_bytes(bad) catch { _ => continue }
+                for _ in 0..5u32 { other.step(DT) }
+            }
+        }
+    }
+}
+
+test "whatever a game does, the world stays sound" (seed: u64) { meddle(seed.to_u32(), false)? }
+test "even when it ties together what is far apart" (seed: u64) { meddle(seed.to_u32(), true)? }

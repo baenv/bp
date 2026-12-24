@@ -1,0 +1,343 @@
+/// A whole world as bytes: for a file, a network or another day.
+namespace bp
+
+const MAGIC: [u8; 4] = [0x42, 0x50, 0x32, 0x44]
+/// Goes up whenever what a world is made of changes. Bytes of another version are refused.
+const VERSION: u8 = 1
+
+// `bind.Pack` cannot be derived for what holds a fixed list, so these three say it themselves, field by field in one order.
+
+impl bind.Pack for Hull {
+    fn pack(x: Hull, mut out: buf<u8>) {
+        bind.Pack.pack(x.n, mut out)
+        bind.Pack.pack(x.radius, mut out)
+        for i in 0..x.n { bind.Pack.pack(x.corner(i), mut out) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Hull fails { std.Malformed } {
+        let n: u64 = bind.Pack.unpack(bytes, mut r)?
+        let radius: f32 = bind.Pack.unpack(bytes, mut r)?
+        if n == 0 || n > MAX_CORNERS { fail std.Malformed { at: r.at } }
+        let points: Vec<Vec2> = []
+        for _ in 0..n { points.push(bind.Pack.unpack(bytes, mut r)?) }
+        hull_of(points, radius)
+    }
+}
+
+impl bind.Pack for Contact {
+    fn pack(x: Contact, mut out: buf<u8>) {
+        bind.Pack.pack(x.a, mut out); bind.Pack.pack(x.b, mut out); bind.Pack.pack(x.body_a, mut out)
+        bind.Pack.pack(x.body_b, mut out); bind.Pack.pack(x.links[0], mut out); bind.Pack.pack(x.links[1], mut out)
+        bind.Pack.pack(x.slot, mut out); bind.Pack.pack(x.ghost, mut out); bind.Pack.pack(x.ledge, mut out)
+        bind.Pack.pack(x.pass, mut out); bind.Pack.pack(x.touching, mut out); bind.Pack.pack(x.friction, mut out)
+        bind.Pack.pack(x.bounce, mut out); bind.Pack.pack(x.normal, mut out); bind.Pack.pack(x.count, mut out)
+        bind.Pack.pack(x.spots[0], mut out); bind.Pack.pack(x.spots[1], mut out); bind.Pack.pack(x.seen, mut out)
+        bind.Pack.pack(x.slack, mut out); bind.Pack.pack(x.kept[0], mut out); bind.Pack.pack(x.kept[1], mut out)
+        bind.Pack.pack(x.facing, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Contact fails { std.Malformed } {
+        let x = Contact {}
+        x.a = bind.Pack.unpack(bytes, mut r)?; x.b = bind.Pack.unpack(bytes, mut r)?; x.body_a = bind.Pack.unpack(bytes, mut r)?
+        x.body_b = bind.Pack.unpack(bytes, mut r)?; x.links[0] = bind.Pack.unpack(bytes, mut r)?; x.links[1] = bind.Pack.unpack(bytes, mut r)?
+        x.slot = bind.Pack.unpack(bytes, mut r)?; x.ghost = bind.Pack.unpack(bytes, mut r)?; x.ledge = bind.Pack.unpack(bytes, mut r)?
+        x.pass = bind.Pack.unpack(bytes, mut r)?; x.touching = bind.Pack.unpack(bytes, mut r)?; x.friction = bind.Pack.unpack(bytes, mut r)?
+        x.bounce = bind.Pack.unpack(bytes, mut r)?; x.normal = bind.Pack.unpack(bytes, mut r)?; x.count = bind.Pack.unpack(bytes, mut r)?
+        x.spots[0] = bind.Pack.unpack(bytes, mut r)?; x.spots[1] = bind.Pack.unpack(bytes, mut r)?; x.seen = bind.Pack.unpack(bytes, mut r)?
+        x.slack = bind.Pack.unpack(bytes, mut r)?; x.kept[0] = bind.Pack.unpack(bytes, mut r)?; x.kept[1] = bind.Pack.unpack(bytes, mut r)?
+        x.facing = bind.Pack.unpack(bytes, mut r)?
+        x
+    }
+}
+
+impl bind.Pack for Joint {
+    fn pack(x: Joint, mut out: buf<u8>) {
+        bind.Pack.pack(x.gen, mut out); bind.Pack.pack(x.alive, mut out); bind.Pack.pack(x.body_a, mut out)
+        bind.Pack.pack(x.body_b, mut out); bind.Pack.pack(x.links[0], mut out); bind.Pack.pack(x.links[1], mut out)
+        bind.Pack.pack(x.grip, mut out); bind.Pack.pack(x.at_a, mut out); bind.Pack.pack(x.at_b, mut out)
+        bind.Pack.pack(x.rest, mut out); bind.Pack.pack(x.collide, mut out); bind.Pack.pack(x.push, mut out)
+        bind.Pack.pack(x.low, mut out); bind.Pack.pack(x.high, mut out); bind.Pack.pack(x.motor, mut out)
+        bind.Pack.pack(x.bounce, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Joint fails { std.Malformed } {
+        let x = Joint { grip: .Hold { hold: .Rope { length: 0.0 } } }
+        x.gen = bind.Pack.unpack(bytes, mut r)?; x.alive = bind.Pack.unpack(bytes, mut r)?; x.body_a = bind.Pack.unpack(bytes, mut r)?
+        x.body_b = bind.Pack.unpack(bytes, mut r)?; x.links[0] = bind.Pack.unpack(bytes, mut r)?; x.links[1] = bind.Pack.unpack(bytes, mut r)?
+        x.grip = bind.Pack.unpack(bytes, mut r)?; x.at_a = bind.Pack.unpack(bytes, mut r)?; x.at_b = bind.Pack.unpack(bytes, mut r)?
+        x.rest = bind.Pack.unpack(bytes, mut r)?; x.collide = bind.Pack.unpack(bytes, mut r)?; x.push = bind.Pack.unpack(bytes, mut r)?
+        x.low = bind.Pack.unpack(bytes, mut r)?; x.high = bind.Pack.unpack(bytes, mut r)?; x.motor = bind.Pack.unpack(bytes, mut r)?
+        x.bounce = bind.Pack.unpack(bytes, mut r)?
+        x
+    }
+}
+
+/// What of a world goes into the bytes. The working memory of a step is empty between steps and stays out.
+@derive(bind.Pack)
+struct Saved {
+    settings: Settings
+    bodies: Vec<Mass>
+    parts: Vec<Part>
+    contacts: Vec<Contact>
+    joints: Vec<Joint>
+    /// The first free place among bodies, shapes, contacts and joints.
+    free: Vec<u32>
+    fixed: Tree
+    moving: Tree
+    awake: Vec<u32>
+    active: Vec<u32>
+    moved: Vec<u32>
+    began: Vec<Touch>
+    ended: Vec<Touch>
+    left: Vec<Touch>
+    hard: Vec<Blow>
+    steps: u64
+}
+
+/// Everything there is to the world. `World.from_bytes` makes the same one again, which goes on to the same bits.
+pub fn World.to_bytes(w: World) -> Vec<u8> {
+    let c = w.clone()
+    let s = Saved {
+        settings: c.settings, bodies: move c.bodies, parts: move c.parts, contacts: move c.contacts, joints: move c.joints,
+        free: [c.free_body, c.free_part, c.free_contact, c.free_joint], fixed: move c.fixed, moving: move c.moving,
+        awake: move c.awake, active: move c.active, moved: move c.moved, began: move c.began, ended: move c.ended, left: move c.left,
+        hard: move c.hard, steps: c.steps,
+    }
+    let out: Vec<u8> = []
+    for b in MAGIC { out.push(b) }
+    out.push(VERSION)
+    bind.Pack.pack(s, mut out.items)
+    out
+}
+
+/// The world that `to_bytes` wrote. Bytes that are damaged, or come from another version of BP, are refused.
+pub fn World.from_bytes(bytes: [u8]) -> World fails { Error } {
+    let s = unpack(bytes) catch { _ => fail Error.BadBytes }
+    if s.free.len() != 4 { fail Error.BadBytes }
+    let w = World {
+        settings: s.settings, bodies: move s.bodies, parts: move s.parts, contacts: move s.contacts, joints: move s.joints,
+        free_body: s.free[0], free_part: s.free[1], free_contact: s.free[2], free_joint: s.free[3], fixed: move s.fixed,
+        moving: move s.moving, awake: move s.awake, active: move s.active, moved: move s.moved, began: move s.began, ended: move s.ended,
+        left: move s.left, hard: move s.hard, steps: s.steps,
+    }
+    if !w.whole() { fail Error.BadBytes }
+    let room: u64 = 64
+    while room < w.contacts.len() * 2 { room *= 2 }
+    w.pairs.resize(room)
+    for c in w.contacts {
+        if c.a != NONE && !w.pairs.insert(pair_key(c.a, c.b)) { fail Error.BadBytes }
+    }
+    w.desk.room_for(w.joints.len(), w.bodies.len())
+    w
+}
+
+fn unpack(bytes: [u8]) -> Saved fails { std.Malformed, bind.TooLarge } {
+    // A world of a hundred thousand bodies is about this big.
+    let r = bind.reader_with_limit(bytes, 1 << 28)?
+    bind.expect_header(bytes, mut r, MAGIC, VERSION)?
+    let s: Saved = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    s
+}
+
+// ---- Whether bytes make a world -------------------------------------------------------------------------------
+// A step follows indices without asking. So every list is walked once here: each member must be there, belong to the list
+// and be counted once, or the bytes are refused.
+
+fn World.whole(w: World) -> bool {
+    let bodies = w.bodies.len()
+    let parts = w.parts.len()
+    let awake: u64 = 0
+    let hung: u64 = 0
+    let met: u64 = 0
+    let held: u64 = 0
+    for i in 0..bodies {
+        let b = w.bodies[i]
+        if !b.alive { continue }
+        if !b.sane() { return false }
+        if b.slot != NONE {
+            if b.kind == .Fixed || !points(w.awake, b.slot, i) { return false }
+            awake += 1
+        }
+        if b.ring != NONE && !(b.ring.to_u64() < bodies && w.bodies[b.ring.to_u64()].alive && w.bodies[b.ring.to_u64()].kind != .Fixed) { return false }
+        let s = b.shapes
+        while s != NONE {
+            if s.to_u64() >= parts || hung == parts { return false }
+            let p = w.parts[s.to_u64()]
+            if !p.alive || p.body.to_u64() != i { return false }
+            hung += 1
+            s = p.next
+        }
+        let before = NONE
+        let link = b.contacts
+        while link != NONE {
+            if (link >> 1).to_u64() >= w.contacts.len() || met > 2 * w.contacts.len() { return false }
+            let c = w.contacts[(link >> 1).to_u64()]
+            let own = if (link & 1) == 0 { c.body_a } else { c.body_b }
+            if c.a == NONE || own.to_u64() != i || c.links[(link & 1).to_u64()].prev != before { return false }
+            met += 1
+            before = link
+            link = c.links[(link & 1).to_u64()].next
+        }
+        before = NONE
+        link = b.joints
+        while link != NONE {
+            if (link >> 1).to_u64() >= w.joints.len() || held > 2 * w.joints.len() { return false }
+            let j = w.joints[(link >> 1).to_u64()]
+            let own = if (link & 1) == 0 { j.body_a } else { j.body_b }
+            if !j.alive || own.to_u64() != i || j.links[(link & 1).to_u64()].prev != before { return false }
+            held += 1
+            before = link
+            link = j.links[(link & 1).to_u64()].next
+        }
+    }
+    if awake != w.awake.len() { return false }
+    w.whole_parts(hung) && w.whole_contacts(met) && w.whole_joints(held)
+}
+
+@inline fn points(list: [u32], slot: u32, i: u64) -> bool { slot.to_u64() < list.len() && list[slot.to_u64()].to_u64() == i }
+fn fit(numbers: [f32]) -> bool {
+    for x in numbers { if !x.is_finite() { return false } }
+    true
+}
+fn Vec2.fit(a: Vec2) -> bool { a.is_finite() }
+fn Rot.fit(q: Rot) -> bool { fit([q.c, q.s]) }
+
+fn Mass.sane(b: Mass) -> bool {
+    b.at.fit() && b.rot.fit() && b.center.fit() && b.inner.fit() && b.v.fit() && b.force.fit()
+        && fit([b.w, b.torque, b.gravity, b.still]) && good(b.mass) && good(b.inertia) && good(b.im) && good(b.ii) && good(b.drag)
+        && good(b.spin_drag) && good(b.thin) && good(b.wide)
+}
+
+fn World.whole_parts(w: World, hung: u64) -> bool {
+    let live: u64 = 0
+    let moved: u64 = 0
+    let still: u64 = 0
+    for i in 0..w.parts.len() {
+        let p = w.parts[i]
+        if !p.alive { continue }
+        live += 1
+        if p.moved { moved += 1 }
+        if p.body.to_u64() >= w.bodies.len() { return false }
+        let fixed = w.bodies[p.body.to_u64()].kind == .Fixed
+        if fixed { still += 1 }
+        let tree = if fixed { w.fixed.nodes.view_of() } else { w.moving.nodes.view_of() }
+        if p.leaf.to_u64() >= tree.len() || tree[p.leaf.to_u64()].a != NONE || tree[p.leaf.to_u64()].data.to_u64() != i { return false }
+        let h = p.shape.hull
+        for k in 0..h.n { if !h.corner(k).fit() || !h.normal(k).fit() { return false } }
+        // Ground is a line; the solver counts on it.
+        if !good(h.radius) || (p.shape.ground && h.n != 2) || !p.shape.middle.fit() || !good(p.skin.density) || !good(p.skin.friction)
+            || !good(p.skin.bounce) || !p.shape.before.normal.fit() || !p.shape.past.normal.fit() { return false }
+    }
+    if live != hung || moved != w.moved.len() { return false }
+    for k in 0..w.moved.len() {
+        let s = w.moved[k].to_u64()
+        if s >= w.parts.len() || !w.parts[s].alive || !w.parts[s].moved { return false }
+    }
+    // As many flags as entries; an entry twice would leave a flag without one.
+    let seen: Vec<bool> = std.Vec.filled<bool>(w.parts.len(), false)
+    for s in w.moved {
+        if seen[s.to_u64()] { return false }
+        seen[s.to_u64()] = true
+    }
+    let at = w.free_part
+    for _ in 0..w.parts.len() - live {
+        if at.to_u64() >= w.parts.len() || w.parts[at.to_u64()].alive { return false }
+        at = w.parts[at.to_u64()].next
+    }
+    let up = w.free_body
+    let dead: u64 = 0
+    for b in w.bodies { if !b.alive { dead += 1 } }
+    for _ in 0..dead {
+        if up.to_u64() >= w.bodies.len() || w.bodies[up.to_u64()].alive { return false }
+        up = w.bodies[up.to_u64()].ring
+    }
+    at == NONE && up == NONE && w.fixed.whole(still) && w.moving.whole(live - still)
+}
+
+fn World.whole_contacts(w: World, met: u64) -> bool {
+    let used: u64 = 0
+    let active: u64 = 0
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.a == NONE { continue }
+        used += 1
+        if c.a.to_u64() >= w.parts.len() || c.b.to_u64() >= w.parts.len() { return false }
+        let a = w.parts[c.a.to_u64()]
+        let b = w.parts[c.b.to_u64()]
+        if !a.alive || !b.alive || a.body != c.body_a || b.body != c.body_b || a.body == b.body || c.count > 2 { return false }
+        if a.shape.rank() < b.shape.rank() || b.shape.ground { return false }
+        // Without a free body a contact has no colour and no weight to push.
+        if !c.ghost && w.bodies[a.body.to_u64()].kind != .Free && w.bodies[b.body.to_u64()].kind != .Free { return false }
+        if c.slot != NONE { if !points(w.active, c.slot, i) { return false }; active += 1 }
+        // Whatever pushes is awake.
+        if c.slot != NONE && c.touching && !c.ghost {
+            for k in [a.body.to_u64(), b.body.to_u64()] { if w.bodies[k].kind == .Free && w.bodies[k].slot == NONE { return false } }
+        }
+        if !good(c.friction) || !good(c.bounce) || !c.normal.fit() || !c.facing.fit() || !c.seen.at.fit() || !c.seen.rot.fit() || !c.slack.is_finite() { return false }
+        for k in 0..2u64 {
+            let s = c.spots[k]
+            let q = c.kept[k]
+            if !s.ra.fit() || !s.rb.fit() || !fit([s.gap, s.push, s.rub, q.gap]) || !q.on_a.fit() || !q.on_b.fit() { return false }
+        }
+    }
+    if met != 2 * used || active != w.active.len() { return false }
+    let at = w.free_contact
+    for _ in 0..w.contacts.len() - used {
+        if at.to_u64() >= w.contacts.len() || w.contacts[at.to_u64()].a != NONE { return false }
+        at = w.contacts[at.to_u64()].slot
+    }
+    at == NONE
+}
+
+fn World.whole_joints(w: World, held: u64) -> bool {
+    let live: u64 = 0
+    let ends: u64 = 0
+    for j in w.joints {
+        if !j.alive { continue }
+        live += 1
+        let ok = match j.grip {
+            .Hold { hold } => j.body_a != NONE && j.body_a != j.body_b && hold.ok()
+            .Drag { target, spring, force } => j.body_a == NONE && target.fit() && spring.ok() && good(force)
+        }
+        if !ok || !j.at_a.fit() || !j.at_b.fit() || !j.rest.fit() || !j.push.fit() || !fit([j.low, j.high, j.motor, j.bounce]) { return false }
+        ends += if j.body_a == NONE { 1 } else { 2 }
+    }
+    if ends != held { return false }
+    let at = w.free_joint
+    for _ in 0..w.joints.len() - live {
+        if at.to_u64() >= w.joints.len() || w.joints[at.to_u64()].alive { return false }
+        at = w.joints[at.to_u64()].body_a
+    }
+    at == NONE
+}
+
+/// Every node is in the tree once or on the free list once, and the tree has `leaves` leaves.
+fn Tree.whole(t: Tree, leaves: u64) -> bool {
+    let n = t.nodes.len()
+    let seen: u64 = 0
+    let found: u64 = 0
+    let todo: Vec<u32> = []
+    if t.root != NONE {
+        if t.root.to_u64() >= n || t.nodes[t.root.to_u64()].parent != NONE { return false }
+        todo.push(t.root)
+    }
+    while todo.len() > 0 {
+        let i = todo.pop() catch { _ => return false }
+        seen += 1
+        if seen > n { return false }
+        let node = t.nodes[i.to_u64()]
+        if !node.area.lo.fit() || !node.area.hi.fit() { return false }
+        if node.a == NONE { found += 1; if node.height != 0 { return false }; continue }
+        if node.a.to_u64() >= n || node.b.to_u64() >= n || node.a == node.b { return false }
+        let a = t.nodes[node.a.to_u64()]
+        let b = t.nodes[node.b.to_u64()]
+        if a.parent != i || b.parent != i || a.height >= n.to_u32() || b.height >= n.to_u32() || node.height != std.num.max(a.height, b.height) + 1 { return false }
+        todo.push(node.a)
+        todo.push(node.b)
+    }
+    let at = t.free
+    while at != NONE {
+        seen += 1
+        if at.to_u64() >= n || seen > n { return false }
+        at = t.nodes[at.to_u64()].parent
+    }
+    seen == n && found == leaves
+}

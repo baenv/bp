@@ -1,0 +1,341 @@
+namespace bp
+
+/// Names a body. A removed body's id never comes back to mean another one.
+@derive(Copy, Eq, Show, Hash, bind.Pack)
+pub struct BodyId { priv at: u32, priv gen: u32 }
+@derive(Copy, Eq, Show, Hash, bind.Pack)
+pub struct ShapeId { priv at: u32, priv gen: u32 }
+@derive(Copy, Eq, Show, Hash, bind.Pack)
+pub struct JointId { priv at: u32, priv gen: u32 }
+
+/// Numbers for a caller that cannot keep a struct, such as a page talking to the wasm module.
+pub fn BodyId.to_bits(id: BodyId) -> u64 { (id.gen.to_u64() << 32) | id.at.to_u64() }
+pub fn BodyId.from_bits(bits: u64) -> BodyId { BodyId { at: bits.to_u32(), gen: (bits >> 32).to_u32() } }
+pub fn JointId.to_bits(id: JointId) -> u64 { (id.gen.to_u64() << 32) | id.at.to_u64() }
+pub fn JointId.from_bits(bits: u64) -> JointId { JointId { at: bits.to_u32(), gen: (bits >> 32).to_u32() } }
+
+@derive(Copy, bind.Pack)
+pub struct Settings {
+    pub gravity: Vec2 = Vec2 { x: 0.0, y: -10.0 }
+    /// How many of your units make a metre: 1 when you think in metres, 16 when 16 pixels are one metre. Set it so that
+    /// common things are 0.1 to 10 metres; tolerances and the speed at which things come to rest follow from it.
+    pub scale: f32 = 1.0
+    /// Small steps inside each step. More makes tall stacks and long chains stiffer.
+    pub substeps: u32 = 4
+    /// Let still things stop costing time.
+    pub sleep: bool = true
+    /// Slower blows than this, in metres a second, do not bounce.
+    pub bounce_from: f32 = 1.0
+    /// Blows faster than this, in metres a second, are listed in `World.blows`.
+    pub blow_from: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Kind {
+    /// Never moves by itself and nothing moves it. Costs nothing while the world runs.
+    Fixed
+    /// Moves at the speed you give it and pushes others without being pushed: lifts, doors.
+    Driven
+    /// Falls, collides and is pushed.
+    Free
+}
+
+/// What a new body starts with.
+@derive(Copy)
+pub struct Body {
+    pub kind: Kind = .Free
+    pub at: Vec2 = Vec2 {}
+    pub angle: f32 = 0.0
+    pub velocity: Vec2 = Vec2 {}
+    /// Turning speed in radians a second.
+    pub spin: f32 = 0.0
+    /// How much of the world's gravity it feels.
+    pub gravity: f32 = 1.0
+    /// How quickly movement dies down by itself, per second.
+    pub drag: f32 = 0.0
+    pub spin_drag: f32 = 0.0
+    /// Keeps it upright: a character.
+    pub upright: bool = false
+    /// Checks its whole way against moving bodies too, not only against fixed ones. For the few small fast things.
+    pub bullet: bool = false
+    pub sleep: bool = true
+    /// Yours: an index into your own data, for example.
+    pub tag: u64 = 0
+}
+
+/// How a shape feels and what it meets.
+@derive(Copy, bind.Pack)
+pub struct Skin {
+    /// Mass for each square unit: 0 for none, or from 1e-9 to 1e9.
+    pub density: f32 = 1.0
+    pub friction: f32 = 0.6
+    /// 0 stays down, 1 comes back as fast as it hit.
+    pub bounce: f32 = 0.0
+    /// Reports what touches it and lets everything through.
+    pub ghost: bool = false
+    /// Solid only from above, as its body is turned: things jump up through it and land on it. See `World.sink`.
+    pub one_way: bool = false
+    /// The groups this shape is in, one per bit, and the groups it meets. Both sides must agree.
+    pub groups: u32 = 1
+    pub meets: u32 = 0xffff_ffff
+}
+
+/// Two shapes that began or stopped touching during the last step.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Touch { pub a: ShapeId, pub b: ShapeId, pub ghost: bool }
+
+/// Two shapes that hit each other during the last step.
+@derive(Copy, Show, bind.Pack)
+pub struct Blow {
+    pub a: ShapeId
+    pub b: ShapeId
+    pub at: Vec2
+    /// From a to b.
+    pub normal: Vec2
+    /// How fast they closed in.
+    pub speed: f32
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Range { pub lo: f32, pub hi: f32 }
+@derive(Copy, Eq, bind.Pack)
+pub struct Motor {
+    /// Radians a second; along a slide, units a second.
+    pub speed: f32
+    /// The most torque it uses to get there; along a slide, the most force.
+    pub torque: f32
+}
+/// A spring that swings `hertz` times a second, up to a million; `damping` 0 swings on, 1 stops without swinging.
+@derive(Copy, Eq, bind.Pack)
+pub struct Spring { pub hertz: f32, pub damping: f32 = 0.7 }
+
+/// How a joint holds two bodies.
+@derive(Copy, Eq, bind.Pack)
+pub enum Hold {
+    /// Both turn around one place. With `angle` lo and hi both 0 they are welded.
+    Pin { angle: Option<Range>, motor: Option<Motor> }
+    /// The two anchors stay `length` apart, stiff or on a spring.
+    Rod { length: f32, spring: Option<Spring> }
+    /// The two anchors never get further apart than `length`.
+    Rope { length: f32 }
+    /// The second body rides along `axis` of the first on a spring, within `travel`, and turns freely or by motor.
+    Wheel { axis: Vec2, spring: Spring, travel: Range, motor: Option<Motor> }
+    /// The second body moves along `axis` of the first and never turns against it: lifts, doors, pistons. `travel` is how
+    /// far it may go each way from where `at_a` is.
+    Slide { axis: Vec2, travel: Option<Range>, motor: Option<Motor> }
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub shape: ShapeId
+    pub body: BodyId
+    pub at: Vec2
+    pub normal: Vec2
+    /// The share of the way gone, 0 to 1.
+    pub share: f32
+}
+
+// ---- What the world keeps -------------------------------------------------------------------------------------
+
+/// A body as the world keeps it. Lists of shapes, contacts and joints run through the things themselves.
+@derive(Copy, bind.Pack)
+struct Mass {
+    gen: u32 = 0
+    alive: bool = false
+    kind: Kind = .Fixed
+    /// Where its own origin is; `center` is its centre of mass, which is what moves.
+    at: Vec2 = Vec2 {}
+    rot: Rot = Rot {}
+    center: Vec2 = Vec2 {}
+    inner: Vec2 = Vec2 {}
+    v: Vec2 = Vec2 {}
+    w: f32 = 0.0
+    force: Vec2 = Vec2 {}
+    torque: f32 = 0.0
+    mass: f32 = 0.0
+    inertia: f32 = 0.0
+    /// One over mass and inertia; 0 is a body nothing can push.
+    im: f32 = 0.0
+    ii: f32 = 0.0
+    gravity: f32 = 1.0
+    drag: f32 = 0.0
+    spin_drag: f32 = 0.0
+    upright: bool = false
+    bullet: bool = false
+    sleeps: bool = true
+    tag: u64 = 0
+    /// The smallest and largest distance from the centre to the outline.
+    thin: f32 = 0.0
+    wide: f32 = 0.0
+    /// Seconds without moving.
+    still: f32 = 0.0
+    /// Place in `World.awake`, NONE while asleep or fixed.
+    slot: u32 = NONE
+    /// The next body of a group that fell asleep together; they form a ring.
+    ring: u32 = NONE
+    shapes: u32 = NONE
+    contacts: u32 = NONE
+    joints: u32 = NONE
+}
+
+@derive(Copy, bind.Pack)
+struct Part {
+    gen: u32 = 0
+    alive: bool = false
+    body: u32 = NONE
+    /// The next shape of the same body, or the next free place.
+    next: u32 = NONE
+    leaf: u32 = NONE
+    /// The box in the tree, wider than the shape so that small moves change nothing.
+    roomy: Area = NOWHERE
+    /// Listed in `World.moved`.
+    moved: bool = false
+    shape: Shape
+    skin: Skin
+}
+
+/// Links in a body's list; the link of side 1 of contact 7 is 7 * 2 + 1.
+@derive(Copy, bind.Pack)
+struct Link { prev: u32 = NONE, next: u32 = NONE }
+
+@derive(Copy, bind.Pack)
+struct Press {
+    /// From each centre to the place they touch.
+    ra: Vec2 = Vec2 {}
+    rb: Vec2 = Vec2 {}
+    gap: f32 = 0.0
+    /// The push along the normal and along the surface, kept for the next step to start from.
+    push: f32 = 0.0
+    rub: f32 = 0.0
+    id: u32 = 0
+}
+
+/// Which shape of a contact is solid from above only.
+@derive(Copy, Eq, bind.Pack)
+enum Ledge { None, A, B }
+/// Whether the other shape goes through it: no, until it is out, or because `World.sink` let go of it a moment ago.
+@derive(Copy, Eq, bind.Pack)
+enum Pass { No, Through, Sinking }
+
+/// Two shapes whose boxes overlap.
+@derive(Copy)
+struct Contact {
+    a: u32 = NONE
+    b: u32 = NONE
+    body_a: u32 = NONE
+    body_b: u32 = NONE
+    links: [Link; 2] = [Link {}, Link {}]
+    /// Place in `World.active`; NONE while everything about it sleeps. The next free place while unused.
+    slot: u32 = NONE
+    ghost: bool = false
+    /// The one that is solid from above only, if any, and whether the other is on its way through.
+    ledge: Ledge = .None
+    pass: Pass = .No
+    touching: bool = false
+    friction: f32 = 0.0
+    bounce: f32 = 0.0
+    normal: Vec2 = Vec2 {}
+    count: u64 = 0
+    spots: [Press; 2] = [Press {}, Press {}]
+    /// Where b lay in the frame of a when the shapes were last compared, and how far it may go from there before they
+    /// have to be compared again. Until then the same places, kept in each body's frame, stand in for it.
+    seen: Pose = Pose {}
+    slack: f32 = -1.0
+    kept: [Kept; 2] = [Kept {}, Kept {}]
+    facing: Vec2 = Vec2 {}
+}
+
+/// A touching place as each body carries it, from its centre, and the gap it had when the shapes were compared.
+@derive(Copy, bind.Pack)
+struct Kept { on_a: Vec2 = Vec2 {}, on_b: Vec2 = Vec2 {}, gap: f32 = 0.0 }
+
+@derive(Copy, bind.Pack)
+enum Grip {
+    Hold { hold: Hold }
+    /// Pulls a place on the body toward a target.
+    Drag { target: Vec2, spring: Spring, force: f32 }
+}
+
+@derive(Copy)
+struct Joint {
+    gen: u32 = 0
+    alive: bool = false
+    body_a: u32 = NONE
+    body_b: u32 = NONE
+    links: [Link; 2] = [Link {}, Link {}]
+    grip: Grip
+    /// Where it holds, in each body's own frame.
+    at_a: Vec2 = Vec2 {}
+    at_b: Vec2 = Vec2 {}
+    /// How the second body was turned against the first at the start.
+    rest: Rot = Rot {}
+    /// Whether the two bodies still collide.
+    collide: bool = false
+    /// Pushes kept from step to step: along x and y or along the axis, then low end, high end, motor, spring. A slide
+    /// keeps in `bounce` what stops it from turning.
+    push: Vec2 = Vec2 {}
+    low: f32 = 0.0
+    high: f32 = 0.0
+    motor: f32 = 0.0
+    bounce: f32 = 0.0
+    now: Strain = Strain {}
+}
+
+/// What a joint works out once per step.
+@derive(Copy)
+struct Strain {
+    sa: u64 = 0
+    sb: u64 = 0
+    ima: f32 = 0.0
+    iia: f32 = 0.0
+    imb: f32 = 0.0
+    iib: f32 = 0.0
+    ra: Vec2 = Vec2 {}
+    rb: Vec2 = Vec2 {}
+    /// From centre to centre at the start of the step.
+    between: Vec2 = Vec2 {}
+    axis: Vec2 = Vec2 {}
+    turn_mass: f32 = 0.0
+    /// How far the second body was turned out of line at the start of the step.
+    turned: f32 = 0.0
+}
+
+/// A pin while the solver works on it.
+@derive(Copy)
+struct Pinned {
+    sa: u32
+    sb: u32
+    from: u32
+    driven: bool = false
+    limited: bool = false
+    ima: f32
+    iia: f32
+    imb: f32
+    iib: f32
+    ra: Vec2
+    rb: Vec2
+    between: Vec2
+    push: Vec2
+    turn_mass: f32
+    /// How the second body was turned against the first at the start of the step, and how far it may turn.
+    angle: f32 = 0.0
+    lo: f32 = 0.0
+    hi: f32 = 0.0
+    low: f32 = 0.0
+    high: f32 = 0.0
+    speed: f32 = 0.0
+    most: f32 = 0.0
+    motor: f32 = 0.0
+}
+
+/// How firmly a constraint pulls back: speed per distance, and what to keep of the push.
+@derive(Copy)
+struct Soft { pull: f32 = 0.0, mass: f32 = 1.0, keep: f32 = 0.0 }
+
+/// A body during a step: its speed, and how far it has come since the step began.
+@derive(Copy)
+struct Motion { vx: f32 = 0.0, vy: f32 = 0.0, w: f32 = 0.0, spare: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, c: f32 = 1.0, s: f32 = 0.0 }
+
+/// What one substep adds to a body's speed.
+@derive(Copy)
+struct Pull { v: Vec2 = Vec2 {}, w: f32 = 0.0, keep: f32 = 1.0, keep_spin: f32 = 1.0 }

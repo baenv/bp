@@ -1,0 +1,213 @@
+/// How two shapes meet: one or two points, how deep, and which way to push. Everything here is in the frame of the
+/// first shape, close to the origin, so bodies far from the world's origin meet as exactly as near ones.
+namespace bp
+
+@derive(Copy)
+struct Spot { at: Vec2 = Vec2 {}, gap: f32 = 0.0, id: u32 = 0 }
+
+/// `normal` points from the first shape to the second. A `gap` below zero is overlap. Without spots, `clear` is how far
+/// the two may still come together before there can be one.
+@derive(Copy)
+struct Meet { normal: Vec2 = Vec2 {}, count: u64 = 0, spots: [Spot; 2] = [Spot {}, Spot {}], clear: f32 = 0.0 }
+
+@derive(Copy)
+struct Side { gap: f32, i: u64 }
+
+/// The side of `a` that `b` is furthest in front of.
+@inline
+fn parting(a: Hull, b: Hull) -> Side {
+    let best = Side { gap: -1.0e30, i: 0 }
+    let bx = F4 { raw: std.simd.f32x4.load_slice(b.xs, 0) }
+    let by = F4 { raw: std.simd.f32x4.load_slice(b.ys, 0) }
+    for i in 0..a.n {
+        let n = a.normal(i)
+        let gap = bx.mul(all(n.x)).add(by.mul(all(n.y))).least()
+        if b.n > 4 {
+            let bx2 = F4 { raw: std.simd.f32x4.load_slice(b.xs, 4) }
+            let by2 = F4 { raw: std.simd.f32x4.load_slice(b.ys, 4) }
+            gap = less(gap, bx2.mul(all(n.x)).add(by2.mul(all(n.y))).least())
+        }
+        gap = gap - n.dot(a.corner(i))
+        if gap > best.gap { best = Side { gap, i } }
+    }
+    best
+}
+
+@derive(Copy, Eq)
+enum Verdict { Keep, Flatten, Leave }
+
+/// Whether a piece of ground may push along `n`. Past a corner that sticks out the neighbour pushes; into a corner that
+/// folds in only the flat front does. This is what lets a box slide over many pieces as if they were one.
+fn Shape.judge(s: Shape, n: Vec2) -> Verdict {
+    let front = s.hull.normal(0)
+    let along = n.dot(front.left())
+    if size(along) < 0.01 && n.dot(front) > 0.0 { return .Keep }
+    let c = if along < 0.0 { s.before } else { s.past }
+    if !c.out { return .Flatten }
+    if n.dot(front) >= c.normal.dot(front) - 1.0e-4 { .Keep } else { .Leave }
+}
+
+@inline
+fn one(normal: Vec2, at: Vec2, gap: f32, id: u32) -> Meet {
+    Meet { normal, count: 1, spots: [Spot { at, gap, id }, Spot {}] }
+}
+
+/// A round `b` with one corner against anything.
+fn round_on(s: Shape, b: Hull, margin: f32) -> Meet {
+    let a = s.hull
+    let c = b.corner(0)
+    let reach = a.radius + b.radius
+    if a.n == 1 { return corner_on(a.corner(0), c, a.radius, b.radius, margin, 0) }
+    let best = Side { gap: -1.0e30, i: 0 }
+    for i in 0..(if s.ground { 1 } else { a.n }) {
+        let gap = c.sub(a.corner(i)).dot(a.normal(i))
+        if gap > best.gap { best = Side { gap, i } }
+    }
+    if best.gap > reach + margin { return Meet { clear: best.gap - reach - margin } }
+    if s.ground && best.gap < 0.0 { return Meet {} }
+    let v1 = a.corner(best.i)
+    let v2 = a.corner(a.after(best.i))
+    // A line has no inside: on its own axis the gap is 0 however far off the end lies.
+    if best.gap > 1.0e-6 || a.n == 2 {
+        let side = v2.sub(v1)
+        let off = c.sub(v1).dot(side)
+        if off <= 0.0 || off >= side.dot(side) {
+            let m = corner_on(if off <= 0.0 { v1 } else { v2 }, c, a.radius, b.radius, margin, 1)
+            if s.ground && m.count > 0 && s.judge(m.normal) != .Keep { return Meet {} }
+            return m
+        }
+    }
+    let n = a.normal(best.i)
+    one(n, c.plus(n, 0.5 * (a.radius - b.radius - best.gap)), best.gap - reach, 0)
+}
+
+@inline
+fn corner_on(p: Vec2, q: Vec2, ra: f32, rb: f32, margin: f32, id: u32) -> Meet {
+    let d = q.sub(p)
+    let l = d.length()
+    if l > ra + rb + margin { return Meet { clear: l - ra - rb - margin } }
+    let n = d.unit(vec(0.0, 1.0))
+    one(n, p.plus(n, 0.5 * (ra + l - rb)), l - ra - rb, id)
+}
+
+/// Where two lines come closest, as shares of the way along each.
+fn nearest(p1: Vec2, q1: Vec2, p2: Vec2, q2: Vec2) -> (f32, f32) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let c = d1.dot(r)
+    let f = d2.dot(r)
+    let b = d1.dot(d2)
+    let den = a * e - b * b
+    let s: f32 = 0.0
+    if den > 1.0e-6 * a * e { s = within((b * f - c * e) / den, 0.0, 1.0) }
+    let t = (b * s + f) / e
+    if t < 0.0 { t = 0.0; s = within(-c / a, 0.0, 1.0) }
+    else if t > 1.0 { t = 1.0; s = within((b - c) / a, 0.0, 1.0) }
+    (s, t)
+}
+
+/// Two shapes with at least two corners each. `middle` is the centre of `b`.
+fn flat_on(s: Shape, b: Hull, middle: Vec2, margin: f32, slop: f32) -> Meet {
+    let a = s.hull
+    let reach = a.radius + b.radius + margin
+    let mine = parting(a, b)
+    if s.ground {
+        // Only the front counts, and only for something whose middle is in front.
+        let v = a.corner(0)
+        let n = a.normal(0)
+        if middle.sub(v).dot(n) < 0.0 { return Meet {} }
+        if mine.i != 0 {
+            let gap: f32 = 1.0e30
+            for i in 0..b.n { gap = less(gap, b.corner(i).sub(v).dot(n)) }
+            mine = Side { gap, i: 0 }
+        }
+    }
+    if mine.gap > reach { return Meet { clear: mine.gap - reach } }
+    let theirs = parting(b, a)
+    if theirs.gap > reach { return Meet { clear: theirs.gap - reach } }
+    let flip = theirs.gap > mine.gap + 0.1 * slop
+    if s.ground && flip {
+        match s.judge(b.normal(theirs.i).neg()) {
+            .Keep => {}
+            .Flatten => { flip = false }
+            .Leave => { return Meet {} }
+        }
+    }
+    // Lines that do not cross are apart even when neither has the other on one side: two logs end to end.
+    let apart = (a.n == 2 && b.n == 2) || more(mine.gap, theirs.gap) > 0.1 * slop
+    let m = if flip { clip(b, a, theirs.i, apart, margin, 1) } else { clip(a, b, mine.i, apart, margin, 0) }
+    if flip { m.normal = m.normal.neg() }
+    if s.ground && m.count == 1 && m.spots[0].id >= CORNERS {
+        match s.judge(m.normal) {
+            .Keep => {}
+            .Flatten => { m = clip(a, b, 0, false, margin, 0) }
+            .Leave => { return Meet {} }
+        }
+    }
+    m
+}
+
+/// Ids from here on name two corners meeting; below, a side and the corner on it.
+const CORNERS: u32 = 1 << 24
+
+/// Side `i` of `r` against the side of `c` that faces it most.
+fn clip(r: Hull, c: Hull, i: u64, apart: bool, margin: f32, flip: u32) -> Meet {
+    let n = r.normal(i)
+    let j: u64 = 0
+    let least: f32 = 1.0e30
+    for k in 0..c.n {
+        let d = c.normal(k).dot(n)
+        if d < least { least = d; j = k }
+    }
+    let v1 = r.corner(i)
+    let v2 = r.corner(r.after(i))
+    let w1 = c.corner(j)
+    let w2 = c.corner(c.after(j))
+    let id = i.to_u32() | (j.to_u32() << 8) | (flip << 16)
+    if apart {
+        let (s, t) = nearest(v1, v2, w1, w2)
+        if (s == 0.0 || s == 1.0) && (t == 0.0 || t == 1.0) {
+            let p = if s == 0.0 { v1 } else { v2 }
+            let q = if t == 0.0 { w1 } else { w2 }
+            let d = q.sub(p)
+            // Corners straight above one another are two flat sides meeting, which need both ends.
+            if d.dot(n) < 0.9995 * d.length() { return corner_on(p, q, r.radius, c.radius, margin, id | CORNERS) }
+        }
+    }
+    let side = v2.sub(v1)
+    let wide = side.length()
+    let t = side.scale(1.0 / wide)
+    // The facing side runs the other way, so its end comes first along ours.
+    let from = w2.sub(v1).dot(t)
+    let to = w1.sub(v1).dot(t)
+    let span = to - from
+    let lo = w2
+    let hi = w1
+    if span > 1.0e-6 {
+        if from < 0.0 { lo = w2.lerp(w1, within(-from / span, 0.0, 1.0)) }
+        if to > wide { hi = w2.lerp(w1, within((wide - from) / span, 0.0, 1.0)) }
+    }
+    let out = Meet { normal: n }
+    let lift = r.radius - c.radius
+    let g1 = lo.sub(v1).dot(n)
+    let g2 = hi.sub(v1).dot(n)
+    let total = r.radius + c.radius
+    if g1 - total <= margin {
+        out.spots[0] = Spot { at: lo.plus(n, 0.5 * (lift - g1)), gap: g1 - total, id }
+        out.count = 1
+    }
+    if g2 - total <= margin {
+        out.spots[out.count] = Spot { at: hi.plus(n, 0.5 * (lift - g2)), gap: g2 - total, id: id | (1 << 20) }
+        out.count += 1
+    }
+    out
+}
+
+/// `b` must already lie in the frame of `s`, with its centre at `middle`.
+@inline
+fn meet(s: Shape, b: Hull, middle: Vec2, margin: f32, slop: f32) -> Meet {
+    if b.n == 1 { round_on(s, b, margin) } else { flat_on(s, b, middle, margin, slop) }
+}

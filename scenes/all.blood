@@ -1,0 +1,256 @@
+namespace scenes
+
+/// The scenes by number. `size` scales how much there is; every scene works at 1 and above.
+@derive(Copy, Eq, Show)
+pub enum Scene { Pyramid, Heap, Tower, Bridge, Dolls, Drive, Wrecker, Bullets, Grid }
+
+pub const ALL: [Scene; 9] = [.Pyramid, .Heap, .Tower, .Bridge, .Dolls, .Drive, .Wrecker, .Bullets, .Grid]
+
+pub fn Scene.script(s: Scene, size: u32) -> Script {
+    match s {
+        .Pyramid => pyramid(size)
+        .Heap => heap(size)
+        .Tower => tower(size)
+        .Bridge => bridge(size)
+        .Dolls => dolls(size)
+        .Drive => drive(size)
+        .Wrecker => wrecker(size)
+        .Bullets => bullets(size)
+        .Grid => grid(size)
+    }
+}
+
+/// Small numbers that look random and are the same every time.
+struct Dice { state: u32 }
+fn Dice.roll(mut d: Dice, lo: f32, hi: f32) -> f32 {
+    d.state = d.state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    lo + (hi - lo) * ((d.state >> 8).to_f32() / 16777216.0)
+}
+
+fn floor(mut s: Script, half: f32) -> u32 {
+    let g = s.fixed()
+    s.block(g, half, 1.0, 0.0, -1.0, 0.0, Feel {})
+    g
+}
+
+/// `size` rows of boxes.
+fn pyramid(size: u32) -> Script {
+    let s = Script {}
+    floor(mut s, 200.0)
+    for row in 0..size {
+        let y = 0.5 + row.to_f32()
+        for k in 0..size - row {
+            let b = s.free((k.to_f32() - 0.5 * (size - row - 1).to_f32()) * 1.1, y, 0.0)
+            s.block(b, 0.5, 0.5, 0.0, 0.0, 0.0, Feel {})
+        }
+    }
+    s
+}
+
+/// `size` balls, capsules, boxes and stones poured into a bin.
+fn heap(size: u32) -> Script {
+    let s = Script {}
+    let g = floor(mut s, 60.0)
+    let half = 4.0 + std.f32.sqrt(size.to_f32()) * 0.45
+    s.block(g, 0.5, 60.0, -half - 0.5, 60.0, 0.0, Feel {})
+    s.block(g, 0.5, 60.0, half + 0.5, 60.0, 0.0, Feel {})
+    let d = Dice { state: 7 }
+    let across = std.num.max((half * 2.0 / 1.2).to_u32() - 1, 1)
+    for i in 0..size {
+        let x = -half + 1.2 + (i % across).to_f32() * 1.2 + d.roll(-0.1, 0.1)
+        let y = 1.5 + (i / across).to_f32() * 1.3
+        let b = s.free(x, y, d.roll(-3.0, 3.0))
+        let r = d.roll(0.3, 0.5)
+        match i % 4 {
+            0 => { s.ball(b, 0.0, 0.0, r, Feel {}) }
+            1 => { s.block(b, r, r * 0.8, 0.0, 0.0, 0.0, Feel {}) }
+            2 => { s.capsule(b, -r * 0.6, 0.0, r * 0.6, 0.0, r * 0.5, Feel {}) }
+            _ => {
+                let p: Vec<f32> = []
+                let n = 5 + i / 4 % 3
+                for k in 0..n {
+                    let q = bp.Rot.of(6.2831853 * k.to_f32() / n.to_f32())
+                    p.push(q.c * r)
+                    p.push(q.s * r)
+                }
+                s.polygon(b, p, Feel {})
+            }
+        }
+    }
+    s
+}
+
+/// One column of `size` boxes, the hardest thing to keep standing.
+fn tower(size: u32) -> Script {
+    let s = Script {}
+    floor(mut s, 60.0)
+    for i in 0..size {
+        let b = s.free(0.0, 0.5 + i.to_f32(), 0.0)
+        s.block(b, 0.5, 0.5, 0.0, 0.0, 0.0, Feel {})
+    }
+    s
+}
+
+/// A hanging bridge of planks with crates on it. `size` tens of planks.
+fn bridge(size: u32) -> Script {
+    let s = Script {}
+    let g = floor(mut s, 200.0)
+    let n = size * 10 + 10
+    let left = -0.5 * n.to_f32()
+    s.block(g, 3.0, 0.5, left - 3.0, 9.5, 0.0, Feel {})
+    s.block(g, 3.0, 0.5, -left + 3.0, 9.5, 0.0, Feel {})
+    let before = g
+    for i in 0..n {
+        let x = left + i.to_f32() + 0.5
+        let b = s.free(x, 9.875, 0.0)
+        s.block(b, 0.5, 0.125, 0.0, 0.0, 0.0, Feel { density: 4.0 })
+        s.pin(before, b, x - 0.5, 9.875)
+        before = b
+    }
+    s.pin(before, g, -left, 9.875)
+    for i in 0..n / 3 {
+        let b = s.free(left + 2.0 + i.to_f32() * 2.6, 11.0 + (i % 3).to_f32(), 0.0)
+        if i % 2 == 0 { s.block(b, 0.4, 0.4, 0.0, 0.0, 0.0, Feel {}) } else { s.ball(b, 0.0, 0.0, 0.45, Feel {}) }
+    }
+    s
+}
+
+/// People of eleven parts falling down stairs.
+fn dolls(size: u32) -> Script {
+    let s = Script {}
+    let g = floor(mut s, 100.0)
+    for i in 0..12u32 {
+        let h = 0.5 * (12 - i).to_f32() * 0.5
+        s.block(g, 0.75, h, -9.0 + i.to_f32() * 1.5, h, 0.0, Feel {})
+    }
+    s.block(g, 0.5, 8.0, -10.25, 8.0, 0.0, Feel {})
+    s.block(g, 0.5, 8.0, 20.0, 8.0, 0.0, Feel {})
+    for k in 0..size { doll(mut s, -8.0 + (k % 8).to_f32() * 1.7, 8.5 + (k / 8).to_f32() * 2.6, k + 1) }
+    s
+}
+
+@derive(Copy)
+struct Who { x: f32, y: f32, group: u32 }
+
+/// A capsule from a to b, as seen from where the doll stands.
+fn Who.limb(w: Who, mut s: Script, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> u32 {
+    let b = s.free(w.x + 0.5 * (ax + bx), w.y + 0.5 * (ay + by), 0.0)
+    s.capsule(b, 0.5 * (ax - bx), 0.5 * (ay - by), 0.5 * (bx - ax), 0.5 * (by - ay), r, Feel { friction: 0.4 })
+    s.group(b, w.group)
+    b
+}
+
+fn doll(mut s: Script, x: f32, y: f32, number: u32) {
+    let who = Who { x, y, group: 1 + (number - 1) % 30 }
+    let hip = who.limb(mut s, 0.0, 0.0, 0.0, 0.12, 0.13)
+    let chest = who.limb(mut s, 0.0, 0.32, 0.0, 0.62, 0.15)
+    s.hinge(hip, chest, x, y + 0.2, -0.6, 0.6)
+    let head = who.limb(mut s, 0.0, 0.92, 0.0, 1.0, 0.13)
+    s.hinge(chest, head, x, y + 0.8, -0.5, 0.5)
+    for side in [-1.0f32, 1.0f32] {
+        let thigh = who.limb(mut s, 0.03 * side, -0.08, 0.06 * side, -0.42, 0.09)
+        s.hinge(hip, thigh, x + 0.03 * side, y - 0.05, -0.9, 0.9)
+        let shin = who.limb(mut s, 0.06 * side, -0.52, 0.06 * side, -0.88, 0.075)
+        s.hinge(thigh, shin, x + 0.06 * side, y - 0.47, if side < 0.0 { -1.6 } else { -0.1 }, if side < 0.0 { 0.1 } else { 1.6 })
+        let arm = who.limb(mut s, 0.1 * side, 0.62, 0.16 * side, 0.36, 0.065)
+        s.hinge(chest, arm, x + 0.1 * side, y + 0.66, -2.2, 2.2)
+        let hand = who.limb(mut s, 0.16 * side, 0.28, 0.17 * side, 0.02, 0.055)
+        s.hinge(arm, hand, x + 0.16 * side, y + 0.32, if side < 0.0 { -0.1 } else { -1.8 }, if side < 0.0 { 1.8 } else { 0.1 })
+    }
+}
+
+/// A car on rolling ground with crates in its way.
+fn drive(size: u32) -> Script {
+    let s = Script {}
+    let g = s.fixed()
+    let points: Vec<f32> = [-30.0, 12.0, -20.0, 0.0]
+    let n = 60 + size * 20
+    for i in 0..n {
+        let x = i.to_f32() * 2.0 - 10.0
+        let ramp = if x < 0.0 { 0.0 } else { std.f32.min(x / 40.0, 1.0) }
+        points.push(x)
+        points.push(ramp * (1.6 * bp.Rot.of(x * 0.21).s + 0.9 * bp.Rot.of(x * 0.53).s))
+    }
+    let end = n.to_f32() * 2.0 - 10.0
+    points.push(end + 10.0)
+    points.push(14.0)
+    s.ground(g, false, points, 0.8)
+    let body = s.free(-12.0, 1.6, 0.0)
+    s.polygon(body, [-1.5, -0.4, 1.5, -0.4, 1.6, 0.05, 0.6, 0.2, 0.1, 0.65, -1.0, 0.65, -1.5, 0.2], Feel { friction: 0.3 })
+    for x in [-1.0f32, 1.05f32] {
+        let tyre = s.free(-12.0 + x, 1.15, 0.0)
+        s.ball(tyre, 0.0, 0.0, 0.42, Feel { friction: 1.5 })
+        s.wheel(body, tyre, -12.0 + x, 1.15, 5.0, 0.7, -0.25, 0.25, 0.0, 6.0)
+    }
+    for i in 0..size * 4 {
+        let x = 12.0 + i.to_f32() * 9.0
+        for k in 0..3u32 {
+            let b = s.free(x, 4.0 + k.to_f32() * 0.8, 0.0)
+            s.block(b, 0.35, 0.35, 0.0, 0.0, 0.0, Feel { density: 0.3 })
+        }
+    }
+    s
+}
+
+/// A heavy ball on a long chain, swung at a wall `size` bricks high.
+fn wrecker(size: u32) -> Script {
+    let s = Script {}
+    let g = floor(mut s, 100.0)
+    let top = 15.0
+    let before = g
+    for i in 0..16u32 {
+        let x = -0.35 - i.to_f32() * 0.7
+        let b = s.free(x, top, 0.0)
+        s.capsule(b, -0.3, 0.0, 0.3, 0.0, 0.08, Feel { density: 4.0 })
+        s.pin(before, b, x + 0.35, top)
+        before = b
+    }
+    let ball = s.free(-12.4, top, 0.0)
+    s.ball(ball, 0.0, 0.0, 1.2, Feel { density: 6.0 })
+    s.pin(before, ball, -11.2, top)
+    for row in 0..size {
+        for k in 0..6u32 {
+            let shift = if row % 2 == 0 { 0.0 } else { 0.5 }
+            let b = s.free(2.0 + (k.to_f32() + shift) * 1.02, 0.25 + row.to_f32() * 0.5, 0.0)
+            s.block(b, 0.5, 0.25, 0.0, 0.0, 0.0, Feel {})
+        }
+    }
+    s
+}
+
+/// Small fast things thrown at thin walls: nothing may come out on the other side.
+fn bullets(size: u32) -> Script {
+    let s = Script {}
+    let g = s.fixed()
+    for k in 0..4u32 {
+        let q = bp.Rot.of(k.to_f32() * 1.5707963)
+        s.block(g, 0.05, 10.05, q.c * 10.0, q.s * 10.0, k.to_f32() * 1.5707963, Feel { bounce: 0.6 })
+    }
+    let d = Dice { state: 11 }
+    for i in 0..size {
+        let q = bp.Rot.of(d.roll(-3.1, 3.1))
+        let v = d.roll(60.0, 300.0)
+        let b = s.body(.Free, d.roll(-6.0, 6.0), d.roll(-6.0, 6.0), 0.0, q.c * v, q.s * v, d.roll(-20.0, 20.0), false)
+        if i % 2 == 0 { s.ball(b, 0.0, 0.0, 0.08, Feel { bounce: 0.6 }) } else { s.block(b, 0.12, 0.05, 0.0, 0.0, 0.0, Feel { bounce: 0.6 }) }
+    }
+    s
+}
+
+/// A net of `size` by `size` balls hung from its top row: many joints, no contacts.
+fn grid(size: u32) -> Script {
+    let s = Script {}
+    let g = s.fixed()
+    let first = s.bodies
+    for y in 0..size {
+        for x in 0..size {
+            let b = s.free(x.to_f32() - 0.5 * size.to_f32(), -y.to_f32(), 0.0)
+            s.ball(b, 0.0, 0.0, 0.3, Feel {})
+            s.group(b, 1)
+            let px = x.to_f32() - 0.5 * size.to_f32()
+            if y == 0 && x % 4 == 0 { s.pin(g, b, px, 0.0) }
+            if x > 0 { s.pin(b - 1, b, px - 0.5, -y.to_f32()) }
+            if y > 0 { s.pin(first + (y - 1) * size + x, b, px, 0.5 - y.to_f32()) }
+        }
+    }
+    s
+}

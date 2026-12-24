@@ -1,0 +1,8 @@
+/// 2D rigid body physics for games. No files, no clock, no threads: numbers in, numbers out, the same everywhere.
+Package {
+    name: "bp"
+    src: "."
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

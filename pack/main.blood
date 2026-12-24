@@ -1,0 +1,48 @@
+namespace pack
+
+/// `pack TEMPLATE OUT` writes the template with every `{{text:FILE}}`, `{{module:FILE}}` and `{{base64:FILE}}` filled in.
+///
+/// Text may hold more of them. A module loses its imports and the word `export`, so that all of them share one script.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.write_out(std.bytes.of_str("usage: pack TEMPLATE OUT\n"))?
+        return
+    }
+    let page = std.bytes.Bytes.new()
+    let template = std.sys.Fs.read(args[0])?
+    fill(template, mut page)?
+    let bytes = std.bytes.Bytes.into_vec(move page)
+    std.sys.Fs.write(args[1], bytes)?
+    std.sys.Stdio.write_out(std.bytes.of_str("${args[1]}: ${bytes.len() / 1024} KB\n"))?
+}
+
+fn fill(from: [u8], mut page: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let at: u64 = 0
+    while at < from.len() {
+        let open = std.bytes.find(from, at, from.len(), std.bytes.of_str("{{"))
+        page.push_bytes(from[at..open])
+        if open == from.len() { return }
+        let colon = std.bytes.find_byte(from, open, from.len(), ':')
+        let close = std.bytes.find(from, open, from.len(), std.bytes.of_str("}}"))
+        if colon >= close || close == from.len() { fail std.Malformed { at: open } }
+        let kind = std.bytes.to_str(from[open + 2..colon])?
+        let file = std.sys.Fs.read(std.bytes.to_str(from[colon + 1..close])?)?
+        if kind == "text" { fill(file, mut page)? }
+        else if kind == "module" { module(file, mut page) }
+        else if kind == "base64" { page.push_str(std.enc.base64_str(file, .Standard)) }
+        else { fail std.Malformed { at: open } }
+        at = close + 2
+    }
+}
+
+fn module(from: [u8], mut page: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < from.len() {
+        let end = std.num.min(std.bytes.find_byte(from, at, from.len(), '\n') + 1, from.len())
+        let line = from[at..end]
+        let skip: u64 = if std.bytes.starts_with(line, std.bytes.of_str("export ")) { 7 } else { 0 }
+        if !std.bytes.starts_with(line, std.bytes.of_str("import ")) { page.push_bytes(line[skip..line.len()]) }
+        at = end
+    }
+}

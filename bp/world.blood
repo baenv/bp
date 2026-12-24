@@ -1,0 +1,503 @@
+namespace bp
+
+/// Everything that moves and touches. It is a plain value: `world.clone()` is a full save, and a clone stepped with the
+/// same calls goes the same way to the last bit, on every machine.
+pub struct World {
+    pub settings: Settings
+    priv bodies: Vec<Mass> = []
+    priv parts: Vec<Part> = []
+    priv contacts: Vec<Contact> = []
+    priv joints: Vec<Joint> = []
+    priv free_body: u32 = NONE
+    priv free_part: u32 = NONE
+    priv free_contact: u32 = NONE
+    priv free_joint: u32 = NONE
+    priv pairs: Pairs = Pairs {}
+    /// Fixed shapes in one tree, all others in another.
+    priv fixed: Tree = Tree {}
+    priv moving: Tree = Tree {}
+    /// Bodies that are free or driven and not asleep, and contacts with at least one of those.
+    priv awake: Vec<u32> = []
+    priv active: Vec<u32> = []
+    /// Shapes whose box in the tree changed since pairs were last looked for.
+    priv moved: Vec<u32> = []
+    /// Began touching, stopped touching, hit hard: during the last step.
+    priv began: Vec<Touch> = []
+    priv ended: Vec<Touch> = []
+    /// Stopped touching because one of the two was taken away; the next step lists them.
+    priv left: Vec<Touch> = []
+    priv hard: Vec<Blow> = []
+    priv desk: Desk = Desk {}
+    priv steps: u64 = 0
+}
+
+/// Working memory of a step. Empty between steps, so a clone does not carry it.
+struct Desk {
+    motion: Vec<Motion> = []
+    pull: Vec<Pull> = []
+    colors: Vec<u32> = []
+    picked: Vec<u32> = []
+    color_of: Vec<u32> = []
+    packs: Vec<Pack> = []
+    joints: Vec<u32> = []
+    /// The pins as they were made, then sorted into fours and single ones.
+    tied: Vec<Pinned> = []
+    pins: Vec<Pinned> = []
+    quads: Vec<Quad> = []
+    rounds: Vec<Round> = []
+    depth: Vec<u32> = []
+    level: Vec<u32> = []
+    starts: Vec<u32> = []
+    order: Vec<u32> = []
+    root: Vec<u32> = []
+    rest: Vec<f32> = []
+    last: Vec<u32> = []
+    bullets: Vec<u32> = []
+}
+
+pub fn World.new(settings: Settings) -> World {
+    World { settings: settings.sound() }
+}
+
+/// Settings that a step can work with: what makes no sense goes back to the usual.
+fn Settings.sound(s: Settings) -> Settings {
+    let out = s
+    if !(s.scale > 1.0e-6) || !near(s.scale) { out.scale = 1.0 }
+    if !s.gravity.is_finite() { out.gravity = Settings {}.gravity }
+    out.substeps = std.num.clamp(s.substeps, 1u32, 32u32)
+    out
+}
+
+/// Makes room ahead of time, so that not even the first steps ask for memory.
+pub fn World.reserve(mut w: World, bodies: u64, contacts: u64) {
+    w.bodies.reserve(bodies)
+    w.parts.reserve(bodies)
+    w.awake.reserve(bodies)
+    w.moved.reserve(bodies * 2)
+    w.moving.nodes.reserve(bodies * 2)
+    w.contacts.reserve(contacts)
+    w.active.reserve(contacts)
+    w.began.reserve(contacts)
+    w.ended.reserve(contacts)
+    w.left.reserve(contacts)
+    w.hard.reserve(contacts)
+    let room: u64 = 64
+    while room < contacts * 2 { room *= 2 }
+    if room > w.pairs.slots.len() { w.pairs.resize(room) }
+    w.desk.motion.reserve(bodies + 1)
+    w.desk.pull.reserve(bodies + 1)
+    w.desk.colors.reserve(bodies * 2 + 2)
+    w.desk.depth.reserve(bodies + 1)
+    w.desk.picked.reserve(contacts)
+    w.desk.color_of.reserve(contacts)
+    w.desk.packs.reserve(contacts / 4 + 2 * COLORS)
+    w.desk.root.reserve(bodies)
+    w.desk.rest.reserve(bodies)
+    w.desk.last.reserve(bodies)
+    w.desk.bullets.reserve(bodies)
+}
+
+// ---- Bodies ---------------------------------------------------------------------------------------------------
+
+pub fn World.add(mut w: World, body: Body) -> BodyId fails { Error } {
+    let ok = body.at.near() && body.angle.is_finite() && body.velocity.is_finite() && body.spin.is_finite()
+        && body.gravity.is_finite() && body.drag.is_finite() && body.drag >= 0.0 && body.spin_drag.is_finite() && body.spin_drag >= 0.0
+    if !ok { fail Error.BadNumber }
+    let fixed = body.kind == .Fixed
+    let m = Mass {
+        alive: true, kind: body.kind, at: body.at, center: body.at, rot: Rot.of(body.angle),
+        v: if fixed { Vec2 {} } else { body.velocity }, w: if fixed || (body.upright && body.kind == .Free) { 0.0 } else { body.spin },
+        gravity: body.gravity, drag: body.drag, spin_drag: body.spin_drag,
+        upright: body.upright, bullet: body.bullet && body.kind == .Free, sleeps: body.sleep, tag: body.tag,
+        im: if body.kind == .Free { 1.0 } else { 0.0 }, mass: if body.kind == .Free { 1.0 } else { 0.0 },
+    }
+    let i = w.free_body
+    if i == NONE {
+        i = w.bodies.len().to_u32()
+        w.bodies.push(m)
+    } else {
+        w.free_body = w.bodies[i.to_u64()].ring
+        m.gen = w.bodies[i.to_u64()].gen
+        w.bodies[i.to_u64()] = m
+    }
+    if !fixed { w.rouse_one(i) }
+    BodyId { at: i, gen: m.gen }
+}
+
+pub fn World.has(w: World, id: BodyId) -> bool {
+    let i = id.at.to_u64()
+    i < w.bodies.len() && w.bodies[i].alive && w.bodies[i].gen == id.gen
+}
+
+@inline
+fn World.find(w: World, id: BodyId) -> u64 fails { Error } {
+    if !w.has(id) { fail Error.Gone }
+    id.at.to_u64()
+}
+
+/// Takes the body away with its shapes and joints. What leaned on it wakes up.
+pub fn World.remove(mut w: World, id: BodyId) fails { Error } {
+    let i = w.find(id)?
+    w.rouse_around(i)
+    while w.bodies[i].joints != NONE { w.drop_joint(w.bodies[i].joints >> 1) }
+    while w.bodies[i].shapes != NONE { w.drop_part(w.bodies[i].shapes) }
+    if w.bodies[i].slot != NONE { w.leave_awake(i) }
+    w.bodies[i] = Mass { gen: id.gen.wrapping_add(1), ring: w.free_body }
+    w.free_body = id.at
+}
+
+/// Where the body's own origin is, and how it is turned.
+pub fn World.pose(w: World, id: BodyId) -> Pose fails { Error } {
+    let i = w.find(id)?
+    Pose { at: w.bodies[i].at, rot: w.bodies[i].rot }
+}
+pub fn World.center(w: World, id: BodyId) -> Vec2 fails { Error } { w.bodies[w.find(id)?].center }
+pub fn World.velocity(w: World, id: BodyId) -> Vec2 fails { Error } { w.bodies[w.find(id)?].v }
+pub fn World.spin(w: World, id: BodyId) -> f32 fails { Error } { w.bodies[w.find(id)?].w }
+pub fn World.mass(w: World, id: BodyId) -> f32 fails { Error } { w.bodies[w.find(id)?].mass }
+pub fn World.kind(w: World, id: BodyId) -> Kind fails { Error } { w.bodies[w.find(id)?].kind }
+pub fn World.tag(w: World, id: BodyId) -> u64 fails { Error } { w.bodies[w.find(id)?].tag }
+pub fn World.is_asleep(w: World, id: BodyId) -> bool fails { Error } {
+    let i = w.find(id)?
+    w.bodies[i].slot == NONE && w.bodies[i].kind != .Fixed
+}
+
+/// Puts a body somewhere else at once. It does not collide on the way.
+pub fn World.place(mut w: World, id: BodyId, at: Vec2, angle: f32) fails { Error } {
+    let i = w.find(id)?
+    if !at.near() || !angle.is_finite() { fail Error.BadNumber }
+    w.rouse_around(i)
+    w.bodies[i].at = at
+    w.bodies[i].rot = Rot.of(angle)
+    w.bodies[i].center = at.add(w.bodies[i].rot.apply(w.bodies[i].inner))
+    w.rehang(i)
+}
+
+pub fn World.set_velocity(mut w: World, id: BodyId, v: Vec2) fails { Error } {
+    let i = w.find(id)?
+    if !v.is_finite() { fail Error.BadNumber }
+    if w.bodies[i].kind == .Fixed { return }
+    if v != w.bodies[i].v { w.stir(i) }
+    w.bodies[i].v = v
+}
+pub fn World.set_spin(mut w: World, id: BodyId, spin: f32) fails { Error } {
+    let i = w.find(id)?
+    if !spin.is_finite() { fail Error.BadNumber }
+    if w.bodies[i].kind == .Fixed || (w.bodies[i].upright && w.bodies[i].kind == .Free) { return }
+    if spin != w.bodies[i].w { w.stir(i) }
+    w.bodies[i].w = spin
+}
+
+/// A push through the centre until the next step ends. Call it every step for a lasting one.
+pub fn World.push(mut w: World, id: BodyId, force: Vec2) fails { Error } {
+    let i = w.find(id)?
+    let all = w.bodies[i].force.add(force)
+    if !all.is_finite() { fail Error.BadNumber }
+    if w.bodies[i].kind != .Free { return }
+    w.rouse(i)
+    w.bodies[i].force = all
+}
+pub fn World.twist(mut w: World, id: BodyId, torque: f32) fails { Error } {
+    let i = w.find(id)?
+    let all = w.bodies[i].torque + torque
+    if !all.is_finite() { fail Error.BadNumber }
+    if w.bodies[i].kind != .Free { return }
+    w.rouse(i)
+    w.bodies[i].torque = all
+}
+/// A knock at a place in the world: changes the speed at once, by `knock` divided by the mass.
+pub fn World.knock(mut w: World, id: BodyId, knock: Vec2, at: Vec2) fails { Error } {
+    let i = w.find(id)?
+    let b = w.bodies[i]
+    let v = b.v.plus(knock, b.im)
+    let spin = b.w + b.ii * at.sub(b.center).cross(knock)
+    if !at.near() || !v.is_finite() || !spin.is_finite() { fail Error.BadNumber }
+    if b.kind != .Free { return }
+    w.rouse(i)
+    w.bodies[i].v = v
+    w.bodies[i].w = spin
+}
+pub fn World.wake(mut w: World, id: BodyId) fails { Error } { w.rouse(w.find(id)?) }
+
+pub fn World.set_gravity(mut w: World, gravity: Vec2) fails { Error } {
+    if !gravity.is_finite() { fail Error.BadNumber }
+    w.settings.gravity = gravity
+    for i in 0..w.bodies.len() { if w.bodies[i].alive { w.rouse(i) } }
+}
+
+// ---- Shapes ---------------------------------------------------------------------------------------------------
+
+/// Hangs a shape on a body; the body's mass follows.
+pub fn World.attach(mut w: World, id: BodyId, shape: Shape, skin: Skin) -> ShapeId fails { Error } {
+    let i = w.find(id)?
+    if !(skin.density == 0.0 || (skin.density >= 1.0e-9 && skin.density <= 1.0e9)) || !(skin.friction >= 0.0) || !skin.friction.is_finite() || !(skin.bounce >= 0.0)
+        || !skin.bounce.is_finite() { fail Error.BadNumber }
+    let at = w.free_part
+    let part = Part { alive: true, body: id.at, next: w.bodies[i].shapes, shape, skin }
+    if at == NONE {
+        at = w.parts.len().to_u32()
+        w.parts.push(part)
+    } else {
+        w.free_part = w.parts[at.to_u64()].next
+        part.gen = w.parts[at.to_u64()].gen
+        w.parts[at.to_u64()] = part
+    }
+    w.bodies[i].shapes = at
+    w.weigh_body(i)
+    w.hang(at)
+    if w.bodies[i].kind != .Fixed { w.rouse(i) }
+    ShapeId { at, gen: part.gen }
+}
+
+/// Ground made of straight pieces through `points`. It is solid from one side: with y up, walk along the points and the
+/// solid is on your right. Things slide over the joins without catching, and pass through from behind.
+pub fn World.ground(mut w: World, id: BodyId, points: [Vec2], closed: bool, skin: Skin) -> Vec<ShapeId> fails { Error } {
+    w.find(id)?
+    let n = points.len()
+    if n < 2 || (closed && n < 3) { fail Error.BadShape }
+    for i in 0..n {
+        if !points[i].near() { fail Error.BadNumber }
+        if i + 1 < n || closed {
+            if points[(i + 1) % n].sub(points[i]).length() < 1.0e-4 * w.settings.scale { fail Error.BadShape }
+        }
+    }
+    let ids: Vec<ShapeId> = []
+    let pieces = if closed { n } else { n - 1 }
+    for i in 0..pieces {
+        let from = points[i]
+        let to = points[(i + 1) % n]
+        let ahead = to.sub(from).unit(Vec2 {})
+        // An open end counts as a corner all the way around to straight ahead.
+        let start = Corner { normal: ahead.neg() }
+        let end = Corner { normal: ahead }
+        if i > 0 || closed {
+            let back = from.sub(points[(i + n - 1) % n]).unit(ahead)
+            start = Corner { normal: back.left(), out: back.cross(ahead) < 0.0 }
+        }
+        if i + 1 < pieces || closed {
+            let on = points[(i + 2) % n].sub(to).unit(ahead)
+            end = Corner { normal: on.left(), out: ahead.cross(on) < 0.0 }
+        }
+        // A hull keeps its outside on the right of its sides, so the piece is stored end first.
+        let shape = Shape { hull: hull_of([to, from], 0.0), middle: from.lerp(to, 0.5), ground: true, before: end, past: start }
+        ids.push(w.attach(id, shape, skin)?)
+    }
+    ids
+}
+
+pub fn World.has_shape(w: World, id: ShapeId) -> bool {
+    let i = id.at.to_u64()
+    i < w.parts.len() && w.parts[i].alive && w.parts[i].gen == id.gen
+}
+/// The body a shape hangs on.
+pub fn World.owner(w: World, id: ShapeId) -> BodyId fails { Error } {
+    if !w.has_shape(id) { fail Error.Gone }
+    w.body_id(w.parts[id.at.to_u64()].body)
+}
+pub fn World.shape(w: World, id: ShapeId) -> Shape fails { Error } {
+    if !w.has_shape(id) { fail Error.Gone }
+    w.parts[id.at.to_u64()].shape
+}
+/// Takes one shape off its body.
+pub fn World.detach(mut w: World, id: ShapeId) fails { Error } {
+    if !w.has_shape(id) { fail Error.Gone }
+    let body = w.parts[id.at.to_u64()].body.to_u64()
+    w.rouse_around(body)
+    if w.parts[id.at.to_u64()].shape.ground { w.open_ends(id.at) }
+    w.drop_part(id.at)
+    w.weigh_body(body)
+}
+
+// ---- What happened, and how much there is ---------------------------------------------------------------------
+
+/// Pairs that began to touch in the last step. Shapes count as touching from 2 cm apart (at scale 1).
+pub fn World.touched(w: World) -> [Touch] { w.began }
+/// Pairs that came apart in the last step, or because a call before it removed or joined one of them. A shape that is
+/// gone may be among them.
+pub fn World.parted(w: World) -> [Touch] { w.ended }
+/// Hard hits in the last step: for sounds, sparks and damage.
+pub fn World.blows(w: World) -> [Blow] { w.hard }
+
+@derive(Copy, Eq, Show)
+pub struct Count { pub bodies: u64, pub awake: u64, pub contacts: u64, pub touching: u64, pub joints: u64 }
+
+pub fn World.count(w: World) -> Count {
+    let c = Count { bodies: 0, awake: w.awake.len(), contacts: w.pairs.count, touching: 0, joints: 0 }
+    for b in w.bodies { if b.alive { c.bodies += 1 } }
+    for k in w.contacts { if k.a != NONE && k.touching { c.touching += 1 } }
+    for j in w.joints { if j.alive { c.joints += 1 } }
+    c
+}
+
+/// Calls `f` for every body.
+pub fn World.each(w: World, f: |BodyId, Pose| -> ()) {
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].alive { f(w.body_id(i.to_u32()), Pose { at: w.bodies[i].at, rot: w.bodies[i].rot }) }
+    }
+}
+
+/// One number that stands for where everything is and how it moves. Two worlds that ran the same way have the same one.
+/// What has not moved anything yet, such as a push or a new joint, is not in it: compare after a step.
+pub fn World.checksum(w: World) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in w.bodies {
+        if !b.alive { continue }
+        for x in [b.at.x, b.at.y, b.rot.c, b.rot.s, b.v.x, b.v.y, b.w] {
+            h = (h ^ x.to_bits().to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+        }
+    }
+    h
+}
+
+// ---- Inside ---------------------------------------------------------------------------------------------------
+
+@inline fn World.body_id(w: World, i: u32) -> BodyId { BodyId { at: i, gen: w.bodies[i.to_u64()].gen } }
+@inline fn World.shape_id(w: World, i: u32) -> ShapeId { ShapeId { at: i, gen: w.parts[i.to_u64()].gen } }
+
+/// The pieces of ground next to `at` end there from now on.
+fn World.open_ends(mut w: World, at: u32) {
+    let gone = w.parts[at.to_u64()].shape.hull
+    let s = w.bodies[w.parts[at.to_u64()].body.to_u64()].shapes
+    while s != NONE {
+        let p = w.parts[s.to_u64()]
+        if s != at && p.shape.ground {
+            // A piece is stored end first.
+            let h = p.shape.hull
+            let ahead = h.corner(0).sub(h.corner(1)).unit(Vec2 {})
+            if h.corner(0) == gone.corner(1) { w.parts[s.to_u64()].shape.before = Corner { normal: ahead } }
+            if h.corner(1) == gone.corner(0) { w.parts[s.to_u64()].shape.past = Corner { normal: ahead.neg() } }
+        }
+        s = p.next
+    }
+}
+
+/// Mass, centre and size from the shapes a body has now.
+fn World.weigh_body(mut w: World, i: u64) {
+    let mass: f32 = 0.0
+    let first = Vec2 {}
+    let s = w.bodies[i].shapes
+    while s != NONE {
+        let p = w.parts[s.to_u64()]
+        if p.skin.density > 0.0 && !p.shape.ground {
+            let m = weigh(p.shape.hull)
+            let k = m.mass * p.skin.density
+            mass += k
+            first = first.plus(m.middle, k)
+        }
+        s = p.next
+    }
+    let inner = if mass > 0.0 { first.scale(1.0 / mass) } else { Vec2 {} }
+    let inertia: f32 = 0.0
+    let thin: f32 = 1.0e30
+    let wide: f32 = 0.0
+    s = w.bodies[i].shapes
+    while s != NONE {
+        let p = w.parts[s.to_u64()]
+        let h = p.shape.hull
+        if p.skin.density > 0.0 && !p.shape.ground {
+            // About the common centre from the start: far from the body's origin, a difference of large numbers is noise.
+            let m = weigh(h)
+            let off = m.middle.sub(inner)
+            inertia += (m.inertia + m.mass * off.dot(off)) * p.skin.density
+        }
+        let nearest = h.radius
+        if h.n > 2 {
+            let least: f32 = 1.0e30
+            for k in 0..h.n { least = less(least, h.corner(k).sub(p.shape.middle).dot(h.normal(k))) }
+            nearest += least
+        }
+        thin = less(thin, nearest)
+        for k in 0..h.n { wide = more(wide, h.corner(k).sub(inner).length() + h.radius) }
+        s = p.next
+    }
+    let b = w.bodies[i]
+    b.thin = if thin < 1.0e30 { thin } else { 0.0 }
+    b.wide = wide
+    if b.kind == .Free {
+        // A body without weight still has to answer to a push.
+        b.mass = if mass > 0.0 { mass } else { 1.0 }
+        b.im = 1.0 / b.mass
+        b.inertia = inertia
+        b.ii = if b.upright || b.inertia <= 0.0 { 0.0 } else { 1.0 / b.inertia }
+        let center = b.at.add(b.rot.apply(inner))
+        b.v = b.v.add(center.sub(b.center).left().scale(b.w))
+        b.center = center
+        b.inner = inner
+    }
+    w.bodies[i] = b
+    // Contacts keep their places as seen from the centre, so they have to be looked up again.
+    let link = b.contacts
+    while link != NONE {
+        w.contacts[(link >> 1).to_u64()].slack = 0.0
+        link = w.contacts[(link >> 1).to_u64()].links[(link & 1).to_u64()].next
+    }
+}
+
+/// Puts a new shape into its tree.
+fn World.hang(mut w: World, at: u32) {
+    let p = w.parts[at.to_u64()]
+    let b = w.bodies[p.body.to_u64()]
+    let area = p.shape.hull.area(Pose { at: b.at, rot: b.rot })
+    if b.kind == .Fixed {
+        w.parts[at.to_u64()].roomy = area
+        w.parts[at.to_u64()].leaf = w.fixed.add(area, at)
+    } else {
+        let roomy = area.grown(ROOM * w.settings.scale)
+        w.parts[at.to_u64()].roomy = roomy
+        w.parts[at.to_u64()].leaf = w.moving.add(roomy, at)
+    }
+    w.note_moved(at)
+}
+
+/// How much wider than the shape its box in the tree is, in metres.
+const ROOM: f32 = 0.1
+
+@inline
+fn World.note_moved(mut w: World, at: u32) {
+    if w.parts[at.to_u64()].moved { return }
+    w.parts[at.to_u64()].moved = true
+    w.moved.push(at)
+}
+
+/// Renews the boxes of a body that was put elsewhere.
+fn World.rehang(mut w: World, i: u64) {
+    let b = w.bodies[i]
+    let s = b.shapes
+    while s != NONE {
+        let p = w.parts[s.to_u64()]
+        let area = p.shape.hull.area(Pose { at: b.at, rot: b.rot })
+        if b.kind == .Fixed { w.fixed.move_to(p.leaf, area) }
+        else {
+            area = area.grown(ROOM * w.settings.scale)
+            w.moving.move_to(p.leaf, area)
+        }
+        w.parts[s.to_u64()].roomy = area
+        w.note_moved(s)
+        s = p.next
+    }
+}
+
+fn World.drop_part(mut w: World, at: u32) {
+    let p = w.parts[at.to_u64()]
+    let body = p.body.to_u64()
+    let link = w.bodies[body].contacts
+    while link != NONE {
+        let c = w.contacts[(link >> 1).to_u64()]
+        let next = c.links[(link & 1).to_u64()].next
+        if c.a == at || c.b == at { w.drop_contact(link >> 1) }
+        link = next
+    }
+    if w.bodies[body].shapes == at { w.bodies[body].shapes = p.next }
+    else {
+        let s = w.bodies[body].shapes
+        while w.parts[s.to_u64()].next != at { s = w.parts[s.to_u64()].next }
+        w.parts[s.to_u64()].next = p.next
+    }
+    if w.bodies[body].kind == .Fixed { w.fixed.remove(p.leaf) } else { w.moving.remove(p.leaf) }
+    if p.moved { w.moved.retain { s => s != at } }
+    w.parts[at.to_u64()].alive = false
+    w.parts[at.to_u64()].moved = false
+    w.parts[at.to_u64()].gen = p.gen.wrapping_add(1)
+    w.parts[at.to_u64()].next = w.free_part
+    w.free_part = at
+}

@@ -1,0 +1,139 @@
+/// Outlines that fold in, cut into shapes that do not.
+namespace bp
+
+/// Cuts an outline into convex shapes to hang on one body. `points` go around it once, either way, and its sides may not
+/// cross. Every piece has at most 8 corners, and together they cover the outline exactly.
+pub fn Shape.split(points: [Vec2]) -> Vec<Shape> fails { Error } {
+    let ring: Vec<Vec2> = []
+    let reach: f32 = 0.0
+    for p in points {
+        if !p.near() { fail Error.BadNumber }
+        reach = more(reach, more(size(p.x - points[0].x), size(p.y - points[0].y)))
+    }
+    let tiny = reach * 1.0e-4
+    for p in points {
+        if ring.len() == 0 || p.sub(ring[ring.len() - 1]).length() > tiny { ring.push(p) }
+    }
+    while ring.len() > 1 && ring[0].sub(ring[ring.len() - 1]).length() <= tiny { ring.truncate(ring.len() - 1) }
+    if ring.len() < 3 { fail Error.BadShape }
+    if turning(ring) < 0.0 { ring.reverse() }
+    if turning(ring) <= reach * reach * 1.0e-5 || crosses(ring) { fail Error.BadShape }
+
+    let pieces = ears(ring, tiny)?
+    melt(ring, mut pieces, tiny)
+    let out: Vec<Shape> = []
+    for piece in pieces {
+        let corners: Vec<Vec2> = []
+        for i in piece { corners.push(ring[i]) }
+        // A sliver holds nothing.
+        if turning(corners) > reach * reach * 1.0e-5 { out.push(Shape.polygon(corners)?) }
+    }
+    if out.len() == 0 { fail Error.BadShape }
+    out
+}
+
+/// Twice the area inside, positive when the ring runs counter-clockwise.
+fn turning(ring: [Vec2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..ring.len() - 1 { sum += ring[i].sub(ring[0]).cross(ring[i + 1].sub(ring[0])) }
+    sum
+}
+
+/// Whether two sides that are not neighbours meet.
+fn crosses(ring: [Vec2]) -> bool {
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        for k in i + 2..n {
+            if i == 0 && k == n - 1 { continue }
+            let c = ring[k]
+            let d = ring[(k + 1) % n]
+            let s1 = b.sub(a).cross(c.sub(a))
+            let s2 = b.sub(a).cross(d.sub(a))
+            let s3 = d.sub(c).cross(a.sub(c))
+            let s4 = d.sub(c).cross(b.sub(c))
+            // On one line they meet only when their boxes do.
+            if s1 == 0.0 && s2 == 0.0 && !box_of(a, b).overlaps(box_of(c, d)) { continue }
+            if ((s1 <= 0.0 && s2 >= 0.0) || (s1 >= 0.0 && s2 <= 0.0)) && ((s3 <= 0.0 && s4 >= 0.0) || (s3 >= 0.0 && s4 <= 0.0)) { return true }
+        }
+    }
+    false
+}
+@inline
+fn box_of(a: Vec2, b: Vec2) -> Area { Area { lo: vec(less(a.x, b.x), less(a.y, b.y)), hi: vec(more(a.x, b.x), more(a.y, b.y)) } }
+
+/// Cuts off one corner after another that has nothing else of the ring inside, always the fattest there is.
+fn ears(ring: [Vec2], tiny: f32) -> Vec<Vec<u64>> fails { Error } {
+    let left: Vec<u64> = []
+    for i in 0..ring.len() { left.push(i) }
+    let out: Vec<Vec<u64>> = []
+    while left.len() > 3 {
+        let n = left.len()
+        let best: f32 = -1.0
+        let pick = n
+        for i in 0..n {
+            let a = ring[left[(i + n - 1) % n]]
+            let b = ring[left[i]]
+            let c = ring[left[(i + 1) % n]]
+            let area = b.sub(a).cross(c.sub(b))
+            if area < 0.0 { continue }
+            // Its height over its longest side: a corner that lies on its neighbours' line is cut off last.
+            let long = more(b.sub(a).length(), more(c.sub(b).length(), c.sub(a).length()))
+            let fat = area / long
+            if fat <= best { continue }
+            let clear = true
+            for k in 0..n {
+                let p = ring[left[k]]
+                if p == a || p == b || p == c { continue }
+                if b.sub(a).cross(p.sub(a)) >= 0.0 && c.sub(b).cross(p.sub(b)) >= 0.0 && a.sub(c).cross(p.sub(c)) >= 0.0 { clear = false; break }
+            }
+            if clear { best = fat; pick = i }
+        }
+        if pick == n { fail Error.BadShape }
+        if best > 0.01 * tiny { out.push([left[(pick + n - 1) % n], left[pick], left[(pick + 1) % n]]) }
+        let _ = left.remove(pick) catch { _ => fail Error.BadShape }
+    }
+    out.push(left)
+    out
+}
+
+/// Joins pieces over a shared side for as long as the result stays convex and small enough.
+fn melt(ring: [Vec2], mut pieces: Vec<Vec<u64>>, tiny: f32) {
+    let i: u64 = 0
+    while i < pieces.len() {
+        let joined = false
+        for k in i + 1..pieces.len() {
+            if join_pieces(ring, pieces[i], pieces[k], tiny) is .Some(both) {
+                pieces[i] = both
+                let _ = pieces.remove(k) catch { _ => return }
+                joined = true
+                break
+            }
+        }
+        if !joined { i += 1 }
+    }
+}
+
+fn join_pieces(ring: [Vec2], a: Vec<u64>, b: Vec<u64>, tiny: f32) -> Option<Vec<u64>> {
+    if a.len() + b.len() - 2 > MAX_CORNERS { return .None }
+    for i in 0..a.len() {
+        for k in 0..b.len() {
+            // The shared side runs the other way round in the other piece.
+            if a[i] != b[(k + 1) % b.len()] || a[(i + 1) % a.len()] != b[k] { continue }
+            let both: Vec<u64> = []
+            for s in 0..a.len() { both.push(a[(i + 1 + s) % a.len()]) }
+            for s in 0..b.len() - 2 { both.push(b[(k + 2 + s) % b.len()]) }
+            let n = both.len()
+            for s in 0..n {
+                let p = ring[both[s]]
+                let q = ring[both[(s + 1) % n]]
+                let r = ring[both[(s + 2) % n]]
+                let side = q.sub(p)
+                if side.cross(r.sub(q)) < -0.01 * tiny * side.length() { return .None }
+            }
+            return .Some(both)
+        }
+    }
+    .None
+}

@@ -1,0 +1,6 @@
+.blood/
+/build/
+*.o
+*.obj
+/tools/*/target/
+.DS_Store

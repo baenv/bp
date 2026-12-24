@@ -1,0 +1,85 @@
+/// Every room can be solved: a player made of a few plain orders plays it, with nothing but the keys.
+namespace game
+
+/// What the test player does next. It gives up after ten seconds of one thing.
+enum Order {
+    /// Walks until the middle of the hero is at x.
+    To { x: f32 }
+    /// Jumps and steers toward x until it stands.
+    Hop { x: f32 }
+    Drop
+    Wait { steps: u32 }
+    /// Waits until these plates are down.
+    Down { plates: u32 }
+    /// Waits until the lift is up.
+    Up
+}
+
+fn way(from: f32, to: f32) -> u32 { if to > from + 0.08 { RIGHT } else if to < from - 0.08 { LEFT } else { 0 } }
+
+/// Carries out the orders and returns the keys it pressed; fails to win when an order cannot be done.
+fn follow(mut r: Room, plan: [Order]) -> Vec<u32> fails { bp.Error } {
+    let keys: Vec<u32> = []
+    for o in plan {
+        for i in 0..600u32 {
+            let at = r.world.pose(r.hero)?.at
+            let (key, done) = match o {
+                .To { x } => (way(at.x, x), way(at.x, x) == 0)
+                .Hop { x } => (way(at.x, x) | (if i > 0 && i < 40 { JUMP } else { 0 }), i > 12 && r.air == 0)
+                .Drop => (if i == 1 { DOWN } else { 0 }, i > 20 && r.air == 0)
+                .Wait { steps } => (0u32, i >= steps)
+                .Down { plates } => (0u32, (r.down & plates) == plates)
+                .Up => (0u32, r.world.pose(r.lifts[0].body)?.at.y > r.lifts[0].to - 0.05)
+            }
+            if done || r.won { break }
+            keys.push(key)
+            r.step(key)?
+        }
+    }
+    keys
+}
+
+fn solves(k: u32, plan: [Order]) -> bool fails { bp.Error } {
+    let r = room(k)?
+    let keys = follow(mut r, plan)?
+    if !r.won { let _ = dbg(r.world.pose(r.hero)?.at); let _ = dbg(r.down) }
+    // The same keys in a fresh room, the way a page sends them.
+    let again = room(k)?
+    for key in keys { again.step(key)? }
+    assert again.won == r.won && again.world.checksum() == r.world.checksum()
+    r.won
+}
+
+test "room 1: push the crate onto the plate and walk out" {
+    assert solves(0, [.To { x: 11.4 }, .Down { plates: 1 }, .Hop { x: 13.8 }, .To { x: 21.2 }])?
+}
+test "room 1: the hero alone is too light" {
+    let r = room(0)?
+    let _ = follow(mut r, [.Hop { x: 9.0 }, .To { x: 12.0 }, .Wait { steps: 200 }])?
+    assert r.down == 0 && !r.won
+}
+test "room 2: up through the boards, the crate over the edge, and down" {
+    assert solves(1, [.Hop { x: 4.6 }, .Hop { x: 6.6 }, .Hop { x: 4.6 }, .Hop { x: 7.4 }, .To { x: 12.4 }, .Down { plates: 1 }, .Drop, .To { x: 20.6 }])?
+}
+test "room 3: ride up with the crate" {
+    assert solves(2, [.To { x: 10.9 }, .Up, .To { x: 15.7 }, .Down { plates: 1 }, .Hop { x: 18.2 }, .To { x: 21.6 }])?
+}
+test "room 4: the bucket under the hopper, then the balls" {
+    assert solves(3, [.To { x: 13.6 }, .To { x: 4.4 }, .Down { plates: 3 }, .To { x: 12.6 }, .Hop { x: 15.2 }, .Hop { x: 18.0 }, .To { x: 21.7 }])?
+}
+test "room 5: let the ball go" {
+    assert solves(4, [.To { x: 9.0 }, .Down { plates: 1 }, .To { x: 7.0 }, .Wait { steps: 300 }, .To { x: 14.0 }, .Hop { x: 16.0 }, .Hop { x: 18.0 }, .Hop { x: 20.0 }, .Hop { x: 22.0 }, .Hop { x: 22.0 }, .To { x: 21.9 }])?
+}
+test "room 5: no way past the crates while the ball hangs" {
+    let r = room(4)?
+    let _ = follow(mut r, [.To { x: 6.6 }, .Hop { x: 11.0 }, .To { x: 14.4 }, .Hop { x: 16.0 }, .Hop { x: 18.0 }, .Hop { x: 21.9 }, .To { x: 21.9 }])?
+    assert !r.won && r.world.pose(r.hero)?.at.x < 15.5
+}
+
+test "going back and playing on is the same as never having gone on" {
+    let g = Game { room: room(0)? }
+    for i in 0..200u32 { g.step(if i % 50 < 30 { RIGHT } else { JUMP }) }
+    let then = g.room.world.checksum()
+    for _ in 0..77u32 { g.step(LEFT) }
+    assert g.back(77) == 200 && g.room.world.checksum() == then
+}

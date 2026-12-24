@@ -1,0 +1,174 @@
+/// Falling asleep and waking up. Bodies that hold each other rest or move together.
+namespace bp
+
+/// Slower than this, in metres a second, for this many seconds, and a group goes to sleep.
+const CALM: f32 = 0.05
+const CALM_FOR: f32 = 0.5
+
+/// Puts one body on the awake list with its contacts.
+fn World.rouse_one(mut w: World, i: u32) {
+    let at = i.to_u64()
+    if w.bodies[at].slot != NONE || w.bodies[at].kind == .Fixed { return }
+    w.bodies[at].slot = w.awake.len().to_u32()
+    w.bodies[at].still = 0.0
+    w.bodies[at].ring = NONE
+    w.awake.push(i)
+    w.activate_around(at)
+}
+
+fn World.activate_around(mut w: World, i: u64) {
+    let link = w.bodies[i].contacts
+    while link != NONE {
+        w.activate(link >> 1)
+        link = w.contacts[(link >> 1).to_u64()].links[(link & 1).to_u64()].next
+    }
+}
+
+/// Wakes a body and everything it fell asleep with; an awake one starts its rest over.
+fn World.rouse(mut w: World, i: u64) {
+    if w.bodies[i].kind == .Fixed { return }
+    if w.bodies[i].slot != NONE { w.bodies[i].still = 0.0; return }
+    let at = i.to_u32()
+    while at != NONE && w.bodies[at.to_u64()].slot == NONE {
+        let next = w.bodies[at.to_u64()].ring
+        w.rouse_one(at)
+        at = next
+    }
+}
+
+/// Wakes a body and all it touches or is joined to: it is about to go or to change place.
+fn World.rouse_around(mut w: World, i: u64) {
+    w.rouse(i)
+    let link = w.bodies[i].contacts
+    while link != NONE {
+        let c = w.contacts[(link >> 1).to_u64()]
+        w.activate(link >> 1)
+        if c.touching && !c.ghost { w.rouse((if (link & 1) == 0 { c.body_b } else { c.body_a }).to_u64()) }
+        link = c.links[(link & 1).to_u64()].next
+    }
+    link = w.bodies[i].joints
+    while link != NONE {
+        let j = w.joints[(link >> 1).to_u64()]
+        let other = if (link & 1) == 0 { j.body_b } else { j.body_a }
+        if other != NONE { w.rouse(other.to_u64()) }
+        link = j.links[(link & 1).to_u64()].next
+    }
+}
+
+/// A new speed: a driven body also wakes what stands on it.
+fn World.stir(mut w: World, i: u64) {
+    if w.bodies[i].kind == .Driven { w.rouse_around(i) } else { w.rouse(i) }
+}
+
+fn World.leave_awake(mut w: World, i: u64) {
+    let slot = w.bodies[i].slot
+    let last = w.awake[w.awake.len() - 1]
+    w.awake[slot.to_u64()] = last
+    w.bodies[last.to_u64()].slot = slot
+    w.awake.truncate(w.awake.len() - 1)
+    w.bodies[i].slot = NONE
+}
+
+fn root_of(mut root: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while root[at.to_u64()] != at {
+        let up = root[root[at.to_u64()].to_u64()]
+        root[at.to_u64()] = up
+        at = up
+    }
+    at
+}
+
+/// Finds the groups whose every member has been still for long enough, and puts them to sleep.
+fn World.settle_down(mut w: World) {
+    if !w.settings.sleep { return }
+    let tired = false
+    for i in w.awake { if w.bodies[i.to_u64()].still >= CALM_FOR { tired = true } }
+    if !tired { return }
+    let root = std.mem.take(mut w.desk.root)
+    let rest = std.mem.take(mut w.desk.rest)
+    let last = std.mem.take(mut w.desk.last)
+    for k in 0..w.awake.len() {
+        let b = w.bodies[w.awake[k].to_u64()]
+        root.push(k.to_u32())
+        rest.push(b.still)
+        last.push(NONE)
+    }
+    for i in w.active {
+        let c = w.contacts[i.to_u64()]
+        if c.count > 0 && !c.ghost && c.pass == .No { w.tie(mut root, mut rest, c.body_a, c.body_b) }
+    }
+    for j in w.joints {
+        if j.alive && j.body_a != NONE { w.tie(mut root, mut rest, j.body_a, j.body_b) }
+    }
+    // What holds for one member holds for its root.
+    for k in 0..root.len() {
+        let r = root_of(mut root, k.to_u32()).to_u64()
+        rest[r] = less(rest[r], rest[k])
+    }
+    // Close each group into a ring, in list order.
+    let left: u64 = 0
+    for k in 0..root.len() {
+        let i = w.awake[k]
+        let r = root_of(mut root, k.to_u32()).to_u64()
+        let b = w.bodies[i.to_u64()]
+        if rest[r] < CALM_FOR || b.kind != .Free {
+            w.awake[left] = i
+            w.bodies[i.to_u64()].slot = left.to_u32()
+            left += 1
+            continue
+        }
+        b.slot = NONE
+        b.v = Vec2 {}
+        b.w = 0.0
+        b.ring = i
+        if last[r] != NONE {
+            let head = last[r].to_u64()
+            b.ring = w.bodies[head].ring
+            w.bodies[head].ring = i
+        }
+        last[r] = i
+        w.bodies[i.to_u64()] = b
+    }
+    if left < w.awake.len() {
+        w.awake.truncate(left)
+        let kept: u64 = 0
+        for k in 0..w.active.len() {
+            let i = w.active[k]
+            let c = w.contacts[i.to_u64()]
+            if w.keeps_busy(c.body_a) || w.keeps_busy(c.body_b) {
+                w.active[kept] = i
+                w.contacts[i.to_u64()].slot = kept.to_u32()
+                kept += 1
+            } else { w.contacts[i.to_u64()].slot = NONE }
+        }
+        w.active.truncate(kept)
+    }
+    root.clear()
+    rest.clear()
+    last.clear()
+    w.desk.root = root
+    w.desk.rest = rest
+    w.desk.last = last
+}
+
+@inline
+fn World.keeps_busy(w: World, i: u32) -> bool {
+    let b = w.bodies[i.to_u64()]
+    b.slot != NONE && (b.kind == .Free || b.v != Vec2 {} || b.w != 0.0)
+}
+
+/// Two bodies that hold each other: same group, or a moving lift that keeps its load awake.
+fn World.tie(w: World, mut root: Vec<u32>, mut rest: Vec<f32>, a: u32, b: u32) {
+    let sa = w.bodies[a.to_u64()].slot
+    let sb = w.bodies[b.to_u64()].slot
+    if sa == NONE || sb == NONE { return }
+    let fa = w.bodies[a.to_u64()].kind == .Free
+    let fb = w.bodies[b.to_u64()].kind == .Free
+    if fa && fb {
+        let ra = root_of(mut root, sa)
+        let rb = root_of(mut root, sb)
+        if ra < rb { root[rb.to_u64()] = ra } else { root[ra.to_u64()] = rb }
+    } else if fa { if w.keeps_busy(b) { rest[sa.to_u64()] = 0.0 } }
+    else if w.keeps_busy(a) { rest[sb.to_u64()] = 0.0 }
+}

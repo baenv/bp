@@ -1,0 +1,299 @@
+/// A tree of boxes that answers "what is near here" without looking at everything. Walks need no stack: a node knows
+/// its parent, so the way on from any leaf is known.
+namespace bp
+
+@derive(Copy, bind.Pack)
+struct Node {
+    area: Area
+    /// The next free node while this one is unused.
+    parent: u32 = NONE
+    /// NONE on a leaf.
+    a: u32 = NONE
+    b: u32 = NONE
+    /// What a leaf stands for.
+    data: u32 = 0
+    height: u32 = 0
+}
+
+@derive(bind.Pack)
+struct Tree { nodes: Vec<Node> = [], root: u32 = NONE, free: u32 = NONE }
+
+const NOWHERE: Area = Area { lo: Vec2 { x: 0.0, y: 0.0 }, hi: Vec2 { x: 0.0, y: 0.0 } }
+
+fn Tree.take(mut t: Tree, node: Node) -> u32 {
+    if t.free == NONE {
+        t.nodes.push(node)
+        return (t.nodes.len() - 1).to_u32()
+    }
+    let i = t.free
+    t.free = t.nodes[i.to_u64()].parent
+    t.nodes[i.to_u64()] = node
+    i
+}
+
+fn Tree.release(mut t: Tree, i: u32) {
+    t.nodes[i.to_u64()] = Node { area: NOWHERE, parent: t.free }
+    t.free = i
+}
+
+fn Tree.add(mut t: Tree, area: Area, data: u32) -> u32 {
+    let leaf = t.take(Node { area, data })
+    t.link(leaf)
+    leaf
+}
+
+fn Tree.remove(mut t: Tree, leaf: u32) {
+    t.unlink(leaf)
+    t.release(leaf)
+}
+
+fn Tree.move_to(mut t: Tree, leaf: u32, area: Area) {
+    t.unlink(leaf)
+    t.nodes[leaf.to_u64()].area = area
+    t.link(leaf)
+}
+
+/// Hangs a leaf beside the node where the boxes above it grow least.
+fn Tree.link(mut t: Tree, leaf: u32) {
+    if t.root == NONE {
+        t.root = leaf
+        t.nodes[leaf.to_u64()].parent = NONE
+        return
+    }
+    let area = t.nodes[leaf.to_u64()].area
+    let at = t.root
+    loop {
+        let n = t.nodes[at.to_u64()]
+        if n.a == NONE { break }
+        let joined = n.area.join(area).girth()
+        // Every node below here pays for this box having grown.
+        let passed = joined - n.area.girth()
+        let na = t.nodes[n.a.to_u64()]
+        let nb = t.nodes[n.b.to_u64()]
+        let ca = passed + na.area.join(area).girth() - (if na.a == NONE { 0.0 } else { na.area.girth() })
+        let cb = passed + nb.area.join(area).girth() - (if nb.a == NONE { 0.0 } else { nb.area.girth() })
+        if joined < ca && joined < cb { break }
+        at = if ca < cb { n.a } else { n.b }
+    }
+    let beside = t.nodes[at.to_u64()]
+    let up = t.take(Node { area: beside.area.join(area), parent: beside.parent, a: at, b: leaf, height: beside.height + 1 })
+    t.swap_child(beside.parent, at, up)
+    t.nodes[at.to_u64()].parent = up
+    t.nodes[leaf.to_u64()].parent = up
+    t.settle(beside.parent)
+}
+
+fn Tree.unlink(mut t: Tree, leaf: u32) {
+    let up = t.nodes[leaf.to_u64()].parent
+    if up == NONE { t.root = NONE; return }
+    let n = t.nodes[up.to_u64()]
+    let other = if n.a == leaf { n.b } else { n.a }
+    t.swap_child(n.parent, up, other)
+    t.nodes[other.to_u64()].parent = n.parent
+    t.release(up)
+    t.settle(n.parent)
+}
+
+@inline
+fn Tree.swap_child(mut t: Tree, parent: u32, old: u32, new: u32) {
+    if parent == NONE { t.root = new; return }
+    let p = parent.to_u64()
+    if t.nodes[p].a == old { t.nodes[p].a = new } else { t.nodes[p].b = new }
+}
+
+/// Refits every box from `at` to the root, and trades a child for a grandchild where that makes a smaller box.
+fn Tree.settle(mut t: Tree, at: u32) {
+    let i = at
+    while i != NONE {
+        t.trade(i)
+        let n = t.nodes[i.to_u64()]
+        let a = t.nodes[n.a.to_u64()]
+        let b = t.nodes[n.b.to_u64()]
+        let area = a.area.join(b.area)
+        let height = std.num.max(a.height, b.height) + 1
+        if area == n.area && height == n.height { return }
+        t.nodes[i.to_u64()].area = area
+        t.nodes[i.to_u64()].height = height
+        i = n.parent
+    }
+}
+
+fn Tree.trade(mut t: Tree, i: u32) {
+    let n = t.nodes[i.to_u64()]
+    let a = t.nodes[n.a.to_u64()]
+    let b = t.nodes[n.b.to_u64()]
+    let best: f32 = -1.0e-6
+    let low = NONE
+    let high = NONE
+    // `high` moves up beside its uncle's place, `low` moves down into it.
+    if b.a != NONE {
+        let ba = t.nodes[b.a.to_u64()].area
+        let bb = t.nodes[b.b.to_u64()].area
+        let was = b.area.girth()
+        let one = a.area.join(bb).girth() - was
+        let two = a.area.join(ba).girth() - was
+        if one < best { best = one; low = n.a; high = b.a }
+        if two < best { best = two; low = n.a; high = b.b }
+    }
+    if a.a != NONE {
+        let aa = t.nodes[a.a.to_u64()].area
+        let ab = t.nodes[a.b.to_u64()].area
+        let was = a.area.girth()
+        let one = b.area.join(ab).girth() - was
+        let two = b.area.join(aa).girth() - was
+        if one < best { best = one; low = n.b; high = a.a }
+        if two < best { best = two; low = n.b; high = a.b }
+    }
+    if low == NONE { return }
+    let uncle = if low == n.a { n.b } else { n.a }
+    t.swap_child(i, low, high)
+    t.swap_child(uncle, high, low)
+    t.nodes[high.to_u64()].parent = i
+    t.nodes[low.to_u64()].parent = uncle
+    let u = t.nodes[uncle.to_u64()]
+    let ua = t.nodes[u.a.to_u64()]
+    let ub = t.nodes[u.b.to_u64()]
+    t.nodes[uncle.to_u64()].area = ua.area.join(ub.area)
+    t.nodes[uncle.to_u64()].height = std.num.max(ua.height, ub.height) + 1
+}
+
+/// The first leaf that touches `area`, or NONE. Go on with `next`; the tree must not change in between.
+@inline
+fn Tree.first(t: Tree, area: Area) -> u32 { if t.root == NONE { NONE } else { t.descend(t.root, area) } }
+@inline
+fn Tree.next(t: Tree, leaf: u32, area: Area) -> u32 {
+    let on = t.onward(leaf)
+    if on == NONE { NONE } else { t.descend(on, area) }
+}
+
+/// The node to look at once everything under `i` is done.
+@inline
+fn Tree.onward(t: Tree, i: u32) -> u32 {
+    let at = i
+    loop {
+        let up = t.nodes[at.to_u64()].parent
+        if up == NONE { return NONE }
+        let b = t.nodes[up.to_u64()].b
+        if b != at { return b }
+        at = up
+    }
+}
+
+fn Tree.descend(t: Tree, from: u32, area: Area) -> u32 {
+    let at = from
+    loop {
+        let n = t.nodes[at.to_u64()]
+        if n.area.overlaps(area) {
+            if n.a == NONE { return at }
+            at = n.a
+        } else {
+            at = t.onward(at)
+            if at == NONE { return NONE }
+        }
+    }
+}
+
+/// A line to follow through a tree.
+@derive(Copy)
+struct Line { from: Vec2, along: Vec2, grow: Vec2 = Vec2 {} }
+
+/// Whether the first `reach` (0 to 1) of the line passes through the box.
+fn Line.crosses(l: Line, a: Area, reach: f32) -> bool {
+    let lo: f32 = 0.0
+    let hi = reach
+    let x1 = a.lo.x - l.grow.x - l.from.x
+    let x2 = a.hi.x + l.grow.x - l.from.x
+    if size(l.along.x) < 1.0e-12 { if x1 > 0.0 || x2 < 0.0 { return false } }
+    else {
+        let k = 1.0 / l.along.x
+        lo = more(lo, less(x1 * k, x2 * k))
+        hi = less(hi, more(x1 * k, x2 * k))
+    }
+    let y1 = a.lo.y - l.grow.y - l.from.y
+    let y2 = a.hi.y + l.grow.y - l.from.y
+    if size(l.along.y) < 1.0e-12 { if y1 > 0.0 || y2 < 0.0 { return false } }
+    else {
+        let k = 1.0 / l.along.y
+        lo = more(lo, less(y1 * k, y2 * k))
+        hi = less(hi, more(y1 * k, y2 * k))
+    }
+    lo <= hi
+}
+
+/// Like `first` and `next` along a line. `after` NONE starts at the root.
+fn Tree.along(t: Tree, l: Line, reach: f32, after: u32) -> u32 {
+    let at = if after == NONE { t.root } else { t.onward(after) }
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        if l.crosses(n.area, reach) {
+            if n.a == NONE { return at }
+            at = n.a
+        } else { at = t.onward(at) }
+    }
+    NONE
+}
+
+/// The pairs of shapes that already have a contact: a set of keys in one flat table.
+@derive(bind.Pack)
+struct Pairs { slots: Vec<u64> = [], count: u64 = 0 }
+
+@inline
+fn pair_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
+
+@inline
+fn Pairs.home(p: Pairs, key: u64) -> u64 {
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    (h ^ (h >> 32)) & (p.slots.len() - 1)
+}
+
+/// Adds the key; false when it was there.
+fn Pairs.insert(mut p: Pairs, key: u64) -> bool {
+    if p.slots.is_empty() { p.resize(64) }
+    let mask = p.slots.len() - 1
+    let i = p.home(key)
+    while p.slots[i] != 0 {
+        if p.slots[i] == key { return false }
+        i = (i + 1) & mask
+    }
+    p.slots[i] = key
+    p.count += 1
+    if p.count * 2 > p.slots.len() { p.resize(p.slots.len() * 2) }
+    true
+}
+
+fn Pairs.remove(mut p: Pairs, key: u64) {
+    if p.slots.is_empty() { return }
+    let mask = p.slots.len() - 1
+    let i = p.home(key)
+    while p.slots[i] != key {
+        if p.slots[i] == 0 { return }
+        i = (i + 1) & mask
+    }
+    p.count -= 1
+    // Close the gap, so a search never stops early.
+    let j = i
+    loop {
+        p.slots[i] = 0
+        loop {
+            j = (j + 1) & mask
+            if p.slots[j] == 0 { return }
+            let home = p.home(p.slots[j])
+            // Stay if home lies cyclically after the gap and up to here.
+            let stays = if i <= j { i < home && home <= j } else { i < home || home <= j }
+            if !stays { break }
+        }
+        p.slots[i] = p.slots[j]
+        i = j
+    }
+}
+
+fn Pairs.resize(mut p: Pairs, room: u64) {
+    let old = std.mem.replace(mut p.slots, Vec.filled<u64>(room, 0u64))
+    let mask = room - 1
+    for key in old {
+        if key == 0 { continue }
+        let i = p.home(key)
+        while p.slots[i] != 0 { i = (i + 1) & mask }
+        p.slots[i] = key
+    }
+}

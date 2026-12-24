@@ -1,0 +1,268 @@
+namespace bp
+
+/// Why a call was refused. The world is unchanged after any of these.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The id belongs to something that was removed.
+    Gone
+    /// A number is infinite, not a number, or outside what the field allows.
+    BadNumber
+    /// The points give no area, or there are too many of them.
+    BadShape
+    /// Not a saved world, a damaged one, or one from another version of BP.
+    BadBytes
+}
+
+/// The most corners one shape has.
+pub const MAX_CORNERS: u64 = 8
+
+/// Convex corners, counter-clockwise with y up, and a radius around them. One corner is a circle, two are a capsule.
+/// Places past `n` repeat the last corner, so four can be read at a time.
+@derive(Copy)
+struct Hull {
+    xs: [f32; 8] = [0.0; 8]
+    ys: [f32; 8] = [0.0; 8]
+    /// Outward normal of the side from corner i to the next one.
+    nx: [f32; 8] = [0.0; 8]
+    ny: [f32; 8] = [0.0; 8]
+    n: u64 = 1
+    radius: f32 = 0.0
+}
+
+@inline fn Hull.corner(h: Hull, i: u64) -> Vec2 { Vec2 { x: h.xs[i], y: h.ys[i] } }
+@inline fn Hull.normal(h: Hull, i: u64) -> Vec2 { Vec2 { x: h.nx[i], y: h.ny[i] } }
+@inline fn Hull.after(h: Hull, i: u64) -> u64 { if i + 1 < h.n { i + 1 } else { 0 } }
+
+/// Corners in order, without repeats, to a hull.
+fn hull_of(points: [Vec2], radius: f32) -> Hull {
+    let h = Hull { n: points.len(), radius }
+    let last = points.len() - 1
+    for i in 0..MAX_CORNERS {
+        let p = points[std.num.min(i, last)]
+        h.xs[i] = p.x
+        h.ys[i] = p.y
+    }
+    if h.n > 1 {
+        for i in 0..h.n {
+            let n = h.corner(h.after(i)).sub(h.corner(i)).unit(vec(1.0, 0.0)).right()
+            h.nx[i] = n.x
+            h.ny[i] = n.y
+        }
+    }
+    h
+}
+
+/// The hull with its outline moved in by `by`, which stays below the distance from its middle to its nearest side.
+fn Hull.inset(h: Hull, by: f32) -> Hull {
+    let out = h
+    let round = less(by, h.radius)
+    out.radius = h.radius - round
+    let left = by - round
+    if h.n < 3 || left <= 0.0 { return out }
+    for i in 0..h.n {
+        let n = h.normal(if i == 0 { h.n - 1 } else { i - 1 })
+        let m = h.normal(i)
+        let k = left / (1.0 + n.dot(m))
+        out.xs[i] = h.xs[i] - k * (n.x + m.x)
+        out.ys[i] = h.ys[i] - k * (n.y + m.y)
+    }
+    out
+}
+
+/// The hull as it lies under `p`.
+@inline
+fn Hull.placed(h: Hull, p: Pose) -> Hull {
+    let out = h
+    let c = all(p.rot.c)
+    let s = all(p.rot.s)
+    let ax = all(p.at.x)
+    let ay = all(p.at.y)
+    let half: u64 = 0
+    while half < h.n {
+        let x = F4 { raw: std.simd.f32x4.load_slice(h.xs, half) }
+        let y = F4 { raw: std.simd.f32x4.load_slice(h.ys, half) }
+        std.simd.f32x4.store_slice(c.mul(x).sub(s.mul(y)).add(ax).raw, mut out.xs, half)
+        std.simd.f32x4.store_slice(s.mul(x).add(c.mul(y)).add(ay).raw, mut out.ys, half)
+        let nx = F4 { raw: std.simd.f32x4.load_slice(h.nx, half) }
+        let ny = F4 { raw: std.simd.f32x4.load_slice(h.ny, half) }
+        std.simd.f32x4.store_slice(c.mul(nx).sub(s.mul(ny)).raw, mut out.nx, half)
+        std.simd.f32x4.store_slice(s.mul(nx).add(c.mul(ny)).raw, mut out.ny, half)
+        half += 4
+    }
+    out
+}
+
+/// The smallest upright box around the hull under `p`.
+@inline
+fn Hull.area(h: Hull, p: Pose) -> Area {
+    let c = all(p.rot.c)
+    let s = all(p.rot.s)
+    let x = F4 { raw: std.simd.f32x4.load_slice(h.xs, 0) }
+    let y = F4 { raw: std.simd.f32x4.load_slice(h.ys, 0) }
+    let wx = c.mul(x).sub(s.mul(y))
+    let wy = s.mul(x).add(c.mul(y))
+    let lo = vec(wx.least(), wy.least())
+    let hi = vec(wx.most(), wy.most())
+    if h.n > 4 {
+        let x2 = F4 { raw: std.simd.f32x4.load_slice(h.xs, 4) }
+        let y2 = F4 { raw: std.simd.f32x4.load_slice(h.ys, 4) }
+        let ux = c.mul(x2).sub(s.mul(y2))
+        let uy = s.mul(x2).add(c.mul(y2))
+        lo = vec(less(lo.x, ux.least()), less(lo.y, uy.least()))
+        hi = vec(more(hi.x, ux.most()), more(hi.y, uy.most()))
+    }
+    Area { lo: lo.add(p.at), hi: hi.add(p.at) }.grown(h.radius)
+}
+
+/// What lies past one end of a ground line: which way the neighbour faces, and whether the corner sticks out.
+@derive(Copy, bind.Pack)
+struct Corner { normal: Vec2 = Vec2 {}, out: bool = true }
+
+/// A solid outline to hang on a body. Make one with `ball`, `capsule`, `block`, `block_at` or `polygon`.
+@derive(Copy, bind.Pack)
+pub struct Shape {
+    priv hull: Hull
+    /// The middle of its mass.
+    priv middle: Vec2
+    /// A piece of ground: solid from the front alone, and it knows its neighbours so nothing trips on the joins.
+    priv ground: bool = false
+    priv before: Corner = Corner {}
+    priv past: Corner = Corner {}
+}
+
+fn fair(size: f32) -> bool { size.is_finite() && size > 1.0e-6 && size < 1.0e6 }
+
+/// A disc around `at`.
+pub fn Shape.ball_at(at: Vec2, radius: f32) -> Shape fails { Error } {
+    if !at.near() || !fair(radius) { fail Error.BadNumber }
+    Shape { hull: hull_of([at], radius), middle: at }
+}
+pub fn Shape.ball(radius: f32) -> Shape fails { Error } { Shape.ball_at(Vec2 {}, radius)? }
+
+/// A line from `a` to `b` with a round border.
+pub fn Shape.capsule(a: Vec2, b: Vec2, radius: f32) -> Shape fails { Error } {
+    if !a.near() || !b.near() || !fair(radius) { fail Error.BadNumber }
+    if b.sub(a).length() < radius * 1.0e-3 { return Shape.ball_at(a, radius)? }
+    Shape { hull: hull_of([a, b], radius), middle: a.lerp(b, 0.5) }
+}
+
+/// A box given by half its width and half its height.
+pub fn Shape.block(half_w: f32, half_h: f32) -> Shape fails { Error } { Shape.block_at(half_w, half_h, Pose {})? }
+pub fn Shape.block_at(half_w: f32, half_h: f32, at: Pose) -> Shape fails { Error } {
+    if !fair(half_w) || !fair(half_h) || !at.at.near() || !at.rot.c.is_finite() || !at.rot.s.is_finite() { fail Error.BadNumber }
+    let p = Pose { at: at.at, rot: at.rot.normal() }
+    let corners = [
+        p.apply(vec(-half_w, -half_h)), p.apply(vec(half_w, -half_h)),
+        p.apply(vec(half_w, half_h)), p.apply(vec(-half_w, half_h)),
+    ]
+    Shape { hull: hull_of(corners, 0.0), middle: p.at }
+}
+
+/// The smallest convex outline around `points`, in any order; at most 8 corners may remain.
+pub fn Shape.polygon(points: [Vec2]) -> Shape fails { Error } {
+    if points.len() < 3 { fail Error.BadShape }
+    let reach: f32 = 0.0
+    for p in points {
+        if !p.near() { fail Error.BadNumber }
+        reach = more(reach, more(size(p.x - points[0].x), size(p.y - points[0].y)))
+    }
+    if reach < 1.0e-5 { fail Error.BadShape }
+    // Walk around the outside from the leftmost point, always taking the turn that keeps every other point to the left.
+    let start: u64 = 0
+    for i in 1..points.len() {
+        let p = points[i]
+        let q = points[start]
+        if p.x < q.x || (p.x == q.x && p.y < q.y) { start = i }
+    }
+    let ring: Vec<Vec2> = []
+    let at = start
+    let near = reach * 1.0e-4
+    loop {
+        if ring.len() == MAX_CORNERS { fail Error.BadShape }
+        let here = points[at]
+        ring.push(here)
+        let next = at
+        for i in 0..points.len() {
+            let to = points[i].sub(here)
+            if to.length() <= near { continue }
+            if next == at { next = i; continue }
+            let best = points[next].sub(here)
+            let turn = best.cross(to)
+            let flat = near * best.length()
+            if turn < -flat || (turn <= flat && to.length() > best.length() && to.dot(best) > 0.0) { next = i }
+        }
+        if next == at || points[next].sub(points[start]).length() <= near { break }
+        at = next
+    }
+    if ring.len() < 3 { fail Error.BadShape }
+    let hull = hull_of(ring, 0.0)
+    let m = weigh(hull)
+    if m.mass <= reach * reach * 1.0e-5 { fail Error.BadShape }
+    Shape { hull, middle: m.middle }
+}
+
+/// The same outline with a round border of `radius` added around it.
+pub fn Shape.rounded(s: Shape, radius: f32) -> Shape fails { Error } {
+    if !fair(radius) { fail Error.BadNumber }
+    let out = s
+    out.hull.radius = s.hull.radius + radius
+    if !fair(out.hull.radius) { fail Error.BadNumber }
+    out
+}
+
+/// How many corners the outline has: 1 for a disc, 2 for a capsule or a piece of ground.
+pub fn Shape.corners(s: Shape) -> u64 { s.hull.n }
+pub fn Shape.corner(s: Shape, i: u64) -> Vec2 requires i < s.hull.n { s.hull.corner(i) }
+pub fn Shape.radius(s: Shape) -> f32 { s.hull.radius }
+/// Whether `p`, given in the body's own frame, is inside. Ground has no inside.
+pub fn Shape.holds(s: Shape, p: Vec2) -> bool {
+    if s.ground { return false }
+    round_on(s, Hull { xs: [p.x; 8], ys: [p.y; 8] }, 0.0).count > 0
+}
+
+@derive(Copy)
+struct Weight { mass: f32, middle: Vec2, inertia: f32 }
+
+const PI: f32 = 3.14159265
+
+/// Area, centre and moment about that centre, for a density of 1. Round corners of a polygon count as square.
+fn weigh(h: Hull) -> Weight {
+    let r = h.radius
+    if h.n == 1 {
+        let m = PI * r * r
+        return Weight { mass: m, middle: h.corner(0), inertia: 0.5 * m * r * r }
+    }
+    if h.n == 2 {
+        let l = h.corner(1).sub(h.corner(0)).length()
+        let disc = PI * r * r
+        let bar = 2.0 * r * l
+        // Two half discs, each with its centre 4r/3pi outside the bar's end.
+        let off = 0.5 * l
+        let lean = 4.0 * r / (3.0 * PI)
+        let ends = disc * (0.5 * r * r + off * off + 2.0 * off * lean)
+        return Weight { mass: disc + bar, middle: h.corner(0).lerp(h.corner(1), 0.5), inertia: ends + bar * (l * l + 4.0 * r * r) / 12.0 }
+    }
+    let points = [Vec2 {}; 8]
+    for i in 0..h.n {
+        let before = if i == 0 { h.n - 1 } else { i - 1 }
+        let n1 = h.normal(before)
+        let n2 = h.normal(i)
+        let mid = n1.add(n2)
+        points[i] = h.corner(i).plus(mid, r / more(0.5 * mid.dot(mid), 0.1))
+    }
+    let o = points[0]
+    let mass: f32 = 0.0
+    let first = Vec2 {}
+    let second: f32 = 0.0
+    for i in 1..h.n - 1 {
+        let a = points[i].sub(o)
+        let b = points[i + 1].sub(o)
+        let twice = a.cross(b)
+        mass += 0.5 * twice
+        first = first.plus(a.add(b), twice / 6.0)
+        second += twice * (a.dot(a) + a.dot(b) + b.dot(b)) / 12.0
+    }
+    if mass <= 0.0 { return Weight { mass: 0.0, middle: o, inertia: 0.0 } }
+    let middle = first.scale(1.0 / mass)
+    Weight { mass, middle: o.add(middle), inertia: second - mass * middle.dot(middle) }
+}

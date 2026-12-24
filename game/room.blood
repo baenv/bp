@@ -1,0 +1,262 @@
+/// One room and everything in it. A room is a plain value: a clone of it stepped with the same keys goes the same way, and
+/// that is all it takes to turn back time.
+namespace game
+
+const DT: f32 = 1.0 / 60.0
+/// What the page paints a shape as.
+const CRATE: u32 = 1
+const LEDGE: u32 = 2
+const HERO: u32 = 3
+const PLATE: u32 = 4
+const GATE: u32 = 5
+const LIFT: u32 = 6
+const HEART: u32 = 7
+const LINK: u32 = 8
+const BALL: u32 = 9
+const CUP: u32 = 10
+
+/// The keys held down during a step, added up.
+const LEFT: u32 = 1
+const RIGHT: u32 = 2
+const JUMP: u32 = 4
+const DOWN: u32 = 8
+
+/// A scale: a slide whose motor pushes up with just `need`. Anything heavier presses it down.
+@derive(Copy)
+struct Plate { slide: bp.JointId, body: bp.BodyId, top: f32, need: f32 }
+
+/// What plates move: a gate opens while all plates in `wires` are down.
+@derive(Copy)
+struct Gate { slide: bp.JointId, wires: u32, speed: f32 }
+
+/// Waits below for the hero, goes up, waits and comes back.
+@derive(Copy)
+struct Lift { slide: bp.JointId, body: bp.BodyId, x0: f32, x1: f32, from: f32, to: f32, up: bool = false, wait: u32 = WAIT }
+const WAIT: u32 = 60
+
+/// Held until the plates in `wires` are down.
+@derive(Copy)
+struct Latch { rope: bp.JointId, wires: u32 }
+
+struct Room {
+    world: bp.World
+    walls: bp.BodyId
+    hero: bp.BodyId
+    heart: bp.BodyId
+    /// Every body the page paints, in the order of `shapes`.
+    bodies: Vec<bp.BodyId> = []
+    /// For each shape: body, what it is, radius, corners, and x, y of each corner in the body's frame.
+    shapes: Vec<f32> = []
+    outline: Vec<bp.Vec2> = []
+    plates: Vec<Plate> = []
+    gates: Vec<Gate> = []
+    lifts: Vec<Lift> = []
+    latches: Vec<Latch> = []
+    ropes: Vec<bp.JointId> = []
+    /// Which plates are down, a bit each.
+    down: u32 = 0
+    won: bool = false
+    /// Steps since the hero stood on something, since jump was pressed, and until a ledge it dropped through counts again.
+    air: u32 = 99
+    asked: u32 = 99
+    sinking: u32 = 0
+    rising: bool = false
+    keys: u32 = 0
+}
+
+// ---- Building -------------------------------------------------------------------------------------------------
+
+/// An empty room. `outline` goes counter-clockwise around the air.
+fn Room.new(outline: [bp.Vec2], hero: bp.Vec2, heart: bp.Vec2) -> Room fails { bp.Error } {
+    let w = bp.World.new(bp.Settings { gravity: bp.vec(0.0, -22.0) })
+    let walls = w.add(bp.Body { kind: .Fixed })?
+    let _ = w.ground(walls, outline, true, bp.Skin { friction: 0.6 })?
+    let him = w.add(bp.Body { at: hero, upright: true, sleep: false })?
+    let goal = w.add(bp.Body { kind: .Fixed, at: heart })?
+    let r = Room { world: w, walls, hero: him, heart: goal }
+    for p in outline { r.outline.push(p) }
+    let _ = r.show(walls)
+    let _ = r.show(him)
+    let _ = r.show(goal)
+    r.hang(him, body_shape()?, HERO, bp.Skin { friction: 0.0, density: 2.18 })?
+    r.hang(goal, bp.Shape.ball(0.45)?, HEART, bp.Skin { ghost: true })?
+    r
+}
+
+fn body_shape() -> bp.Shape fails { bp.Error } { bp.Shape.capsule(bp.vec(0.0, -0.15), bp.vec(0.0, 0.15), 0.3)? }
+
+fn Room.show(mut r: Room, b: bp.BodyId) -> bp.BodyId { r.bodies.push(b); b }
+
+/// Hangs a shape on a body and tells the page.
+fn Room.hang(mut r: Room, b: bp.BodyId, shape: bp.Shape, look: u32, skin: bp.Skin) fails { bp.Error } {
+    r.world.attach(b, shape, skin)?
+    let at: u64 = 0
+    for k in 0..r.bodies.len() { if r.bodies[k] == b { at = k } }
+    for x in [at.to_f32(), look.to_f32(), shape.radius(), shape.corners().to_f32()] { r.shapes.push(x) }
+    for k in 0..shape.corners() {
+        r.shapes.push(shape.corner(k).x)
+        r.shapes.push(shape.corner(k).y)
+    }
+}
+
+fn Room.crate(mut r: Room, x: f32, y: f32, half: f32, density: f32) fails { bp.Error } {
+    let b = r.show(r.world.add(bp.Body { at: bp.vec(x, y + half) })?)
+    r.hang(b, bp.Shape.block(half, half)?, CRATE, bp.Skin { density, friction: 0.5 })?
+}
+
+fn Room.ball(mut r: Room, x: f32, y: f32, radius: f32, density: f32) fails { bp.Error } {
+    let b = r.show(r.world.add(bp.Body { at: bp.vec(x, y) })?)
+    r.hang(b, bp.Shape.ball(radius)?, BALL, bp.Skin { density, friction: 0.3 })?
+}
+
+/// A board from `x0` to `x1` with its top at `y`, solid from above only.
+fn Room.ledge(mut r: Room, x0: f32, x1: f32, y: f32) fails { bp.Error } {
+    let at = bp.Pose { at: bp.vec(0.5 * (x0 + x1), y - 0.1) }
+    r.hang(r.walls, bp.Shape.block_at(0.5 * (x1 - x0), 0.1, at)?, LEDGE, bp.Skin { friction: 0.6, one_way: true })?
+}
+
+/// A scale in a notch of the floor from `x0` to `x1`, its top level with the floor at `y`.
+fn Room.plate(mut r: Room, x0: f32, x1: f32, y: f32, need: f32) fails { bp.Error } {
+    let at = bp.vec(0.5 * (x0 + x1), y - 0.1)
+    let b = r.show(r.world.add(bp.Body { at, gravity: 0.0, sleep: false })?)
+    r.hang(b, bp.Shape.block(0.5 * (x1 - x0) - 0.04, 0.1)?, PLATE, bp.Skin { friction: 0.6 })?
+    let hold = bp.Hold.Slide { axis: bp.vec(0.0, 1.0), travel: .Some(bp.Range { lo: -DEEP, hi: 0.0 }), motor: .Some(bp.Motor { speed: 1.5, torque: need }) }
+    let slide = r.world.join(r.walls, at, b, at, hold, false)?
+    r.plates.push(Plate { slide, body: b, top: at.y, need })
+}
+/// How far a plate goes down.
+const DEEP: f32 = 0.25
+
+/// A block that moves by `way` while the plates in `wires` are down, and back when they are not.
+fn Room.gate(mut r: Room, at: bp.Vec2, half: bp.Vec2, way: bp.Vec2, wires: u32) fails { bp.Error } {
+    let b = r.show(r.world.add(bp.Body { at, gravity: 0.0, sleep: false })?)
+    r.hang(b, bp.Shape.block(half.x, half.y)?, GATE, bp.Skin { density: 3.0, friction: 0.2 })?
+    let hold = bp.Hold.Slide { axis: way, travel: .Some(bp.Range { lo: 0.0, hi: way.length() }), motor: .None }
+    let slide = r.world.join(r.walls, at, b, at, hold, false)?
+    r.gates.push(Gate { slide, wires, speed: 3.0 })
+}
+
+/// A platform that rises from `y0` to `y1` and comes back. Its top is where it stands on.
+fn Room.lift(mut r: Room, x0: f32, x1: f32, y0: f32, y1: f32) fails { bp.Error } {
+    let at = bp.vec(0.5 * (x0 + x1), y0 - 0.2)
+    let b = r.show(r.world.add(bp.Body { at, gravity: 0.0, sleep: false })?)
+    r.hang(b, bp.Shape.block(0.5 * (x1 - x0) - 0.03, 0.2)?, LIFT, bp.Skin { density: 5.0, friction: 0.8 })?
+    let hold = bp.Hold.Slide { axis: bp.vec(0.0, 1.0), travel: .Some(bp.Range { lo: 0.0, hi: y1 - y0 }), motor: .None }
+    let slide = r.world.join(r.walls, at, b, at, hold, false)?
+    r.lifts.push(Lift { slide, body: b, x0, x1, from: at.y, to: y1 - 0.2 })
+}
+
+/// A bucket standing at `x`, `y`: one outline that folds in, cut into convex pieces.
+fn Room.cup(mut r: Room, x: f32, y: f32, wide: f32, high: f32, wall: f32, density: f32) fails { bp.Error } {
+    let b = r.show(r.world.add(bp.Body { at: bp.vec(x, y) })?)
+    let h = 0.5 * wide
+    let outline = [
+        bp.vec(-h, 0.0), bp.vec(h, 0.0), bp.vec(h, high), bp.vec(h - wall, high), bp.vec(h - wall, wall),
+        bp.vec(wall - h, wall), bp.vec(wall - h, high), bp.vec(-h, high),
+    ]
+    for piece in bp.Shape.split(outline)? { r.hang(b, piece, CUP, bp.Skin { density, friction: 0.35 })? }
+}
+
+/// A heavy ball on a chain from `hook`, pulled aside to `at` by a rope that plates let go of.
+fn Room.wrecker(mut r: Room, hook: bp.Vec2, at: bp.Vec2, links: u32, radius: f32, wires: u32) fails { bp.Error } {
+    let way = at.sub(hook)
+    let along = way.unit(bp.vec(0.0, -1.0))
+    let each = (way.length() - radius) / links.to_f32()
+    let angle = std.f32.atan2(along.y, along.x)
+    let before = r.walls
+    for k in 0..links {
+        let from = hook.plus(along, k.to_f32() * each)
+        let b = r.show(r.world.add(bp.Body { at: from.plus(along, 0.5 * each), angle })?)
+        r.hang(b, bp.Shape.capsule(bp.vec(-0.5 * each + 0.08, 0.0), bp.vec(0.5 * each - 0.08, 0.0), 0.08)?, LINK, bp.Skin { density: 6.0, meets: 0 })?
+        let _ = r.world.join(before, from, b, from, .Pin { angle: .None, motor: .None }, false)?
+        before = b
+    }
+    let ball = r.show(r.world.add(bp.Body { at })?)
+    r.hang(ball, bp.Shape.ball(radius)?, BALL, bp.Skin { density: 9.0, friction: 0.3 })?
+    let end = at.plus(along, -radius)
+    let _ = r.world.join(before, end, ball, end, .Pin { angle: .None, motor: .None }, false)?
+    let post = bp.vec(1.0, at.y + 1.5)
+    let rope = r.world.join(r.walls, post, ball, at, .Rope { length: post.sub(at).length() }, true)?
+    r.ropes.push(rope)
+    r.latches.push(Latch { rope, wires })
+}
+
+// ---- One step ---------------------------------------------------------------------------------------------------
+
+fn Room.step(mut r: Room, keys: u32) fails { bp.Error } {
+    r.work()?
+    r.walk(keys)?
+    r.keys = keys
+    r.world.step(DT)
+    r.down = 0
+    for k in 0..r.plates.len() {
+        if r.world.pose(r.plates[k].body)?.at.y < r.plates[k].top - 0.7 * DEEP { r.down = r.down | (1 << k.to_u32()) }
+    }
+    for t in r.world.touched() {
+        if !t.ghost { continue }
+        let (a, b) = (r.world.owner(t.a) catch { _ => continue }, r.world.owner(t.b) catch { _ => continue })
+        if (a == r.heart && b == r.hero) || (b == r.heart && a == r.hero) { r.won = true }
+    }
+}
+
+/// Gates, lifts and latches do what the plates tell them.
+fn Room.work(mut r: Room) fails { bp.Error } {
+    for g in r.gates {
+        let open = (r.down & g.wires) == g.wires
+        r.world.drive(g.slide, .Some(bp.Motor { speed: if open { g.speed } else { -g.speed }, torque: 150.0 }))?
+    }
+    let him = r.world.pose(r.hero)?.at
+    for k in 0..r.lifts.len() {
+        let l = r.lifts[k]
+        let y = r.world.pose(l.body)?.at.y
+        let there = if l.up { y > l.to - 0.03 } else { y < l.from + 0.03 }
+        let near = him.x > l.x0 - 0.3 && him.x < l.x1 + 0.3
+        // It never comes down on the hero, and sets off from below only with the hero on it.
+        if !l.up && near && him.y < y { l.up = true; l.wait = WAIT }
+        else if !there { l.wait = WAIT }
+        else if l.wait > 0 { if l.up || near { l.wait -= 1 } else { l.wait = WAIT } }
+        else { l.up = !l.up; l.wait = WAIT }
+        r.lifts[k] = l
+        r.world.drive(l.slide, .Some(bp.Motor { speed: if l.up { 2.2 } else { -2.2 }, torque: 2000.0 }))?
+    }
+    for l in r.latches {
+        if r.world.has_joint(l.rope) && (r.down & l.wires) == l.wires { r.world.cut(l.rope)? }
+    }
+}
+
+const PACE: f32 = 5.2
+const LEAP: f32 = 9.8
+
+fn Room.walk(mut r: Room, keys: u32) fails { bp.Error } {
+    let v = r.world.velocity(r.hero)?
+    if r.sinking > 0 { r.sinking -= 1 }
+    r.air = std.num.min(r.air + 1, 99)
+    r.asked = std.num.min(r.asked + 1, 99)
+    // What is underfoot, and how that moves.
+    let under = bp.Vec2 {}
+    let hit = r.world.sweep(body_shape()?, r.world.pose(r.hero)?, bp.vec(0.0, -0.08), bp.Seek { skip: .Some(r.hero) })
+    if hit is .Some(h) && h.normal.y > 0.7 && r.sinking == 0 {
+        let floor = r.world.owner(h.shape)?
+        under = r.world.velocity(floor)?
+        if v.y - under.y < 1.0 { r.air = 0; r.rising = false }
+    }
+    let press = keys & ~r.keys
+    if (press & JUMP) != 0 { r.asked = 0 }
+    if (press & DOWN) != 0 && r.air == 0 {
+        r.world.sink(r.hero)?
+        r.sinking = 15
+    }
+    let way: f32 = (if (keys & RIGHT) != 0 { 1.0 } else { 0.0 }) - (if (keys & LEFT) != 0 { 1.0 } else { 0.0 })
+    let want = way * PACE + (if r.air == 0 { under.x } else { 0.0 })
+    let most = (if r.air == 0 { 70.0 } else { 40.0 }) * DT
+    v.x += (want - v.x).max(-most).min(most)
+    // A jump still counts a moment after the edge and a moment before the ground.
+    if r.asked < 7 && r.air < 6 && !r.rising {
+        v.y = under.y + LEAP
+        r.rising = true
+        r.air = 6
+        r.asked = 99
+    }
+    if r.rising && (keys & JUMP) == 0 && v.y > 4.0 { v.y = 4.0 }
+    r.world.set_velocity(r.hero, v)?
+}

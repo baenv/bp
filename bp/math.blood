@@ -1,0 +1,115 @@
+/// Points, turns and boxes. Only `+ - * /` and square roots reach the simulation, so every target gets the same bits.
+namespace bp
+
+/// No body, shape, contact or tree node.
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Vec2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@inline pub fn vec(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+@inline pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+@inline pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+@inline pub fn Vec2.scale(a: Vec2, k: f32) -> Vec2 { Vec2 { x: a.x * k, y: a.y * k } }
+/// `a + b * k`.
+@inline pub fn Vec2.plus(a: Vec2, b: Vec2, k: f32) -> Vec2 { Vec2 { x: a.x + b.x * k, y: a.y + b.y * k } }
+@inline pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+@inline pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+@inline pub fn Vec2.cross(a: Vec2, b: Vec2) -> f32 { a.x * b.y - a.y * b.x }
+/// `a` turned a quarter counter-clockwise (y up).
+@inline pub fn Vec2.left(a: Vec2) -> Vec2 { Vec2 { x: -a.y, y: a.x } }
+@inline pub fn Vec2.right(a: Vec2) -> Vec2 { Vec2 { x: a.y, y: -a.x } }
+@inline pub fn Vec2.length(a: Vec2) -> f32 { std.f32.sqrt(a.dot(a)) }
+@inline pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 { a.plus(b.sub(a), t) }
+/// The direction of `a`, or `otherwise` when `a` is too short to have one.
+@inline pub fn Vec2.unit(a: Vec2, otherwise: Vec2) -> Vec2 {
+    let l = a.length()
+    if l > 1.0e-12 { a.scale(1.0 / l) } else { otherwise }
+}
+@inline pub fn Vec2.is_finite(a: Vec2) -> bool { a.x.is_finite() && a.y.is_finite() }
+/// The furthest place and the largest measure a call takes. Beyond it an f32 no longer tells centimetres apart.
+const FAR: f32 = 1.0e6
+@inline fn near(x: f32) -> bool { size(x) <= FAR }
+@inline fn Vec2.near(a: Vec2) -> bool { near(a.x) && near(a.y) }
+
+/// A turn, kept as its cosine and sine.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Rot { pub c: f32 = 1.0, pub s: f32 = 0.0 }
+
+pub fn Rot.of(angle: f32) -> Rot {
+    let (s, c) = std.f32.sin_cos(angle)
+    Rot { c, s }.normal()
+}
+@inline pub fn Rot.apply(q: Rot, v: Vec2) -> Vec2 { Vec2 { x: q.c * v.x - q.s * v.y, y: q.s * v.x + q.c * v.y } }
+@inline pub fn Rot.undo(q: Rot, v: Vec2) -> Vec2 { Vec2 { x: q.c * v.x + q.s * v.y, y: q.c * v.y - q.s * v.x } }
+/// First `r`, then `q`.
+@inline pub fn Rot.after(q: Rot, r: Rot) -> Rot { Rot { c: q.c * r.c - q.s * r.s, s: q.s * r.c + q.c * r.s } }
+/// How `r` is turned as seen from `q`.
+@inline pub fn Rot.seen(q: Rot, r: Rot) -> Rot { Rot { c: q.c * r.c + q.s * r.s, s: q.c * r.s - q.s * r.c } }
+@inline pub fn Rot.normal(q: Rot) -> Rot {
+    let l = std.f32.sqrt(q.c * q.c + q.s * q.s)
+    if l > 0.0 { Rot { c: q.c / l, s: q.s / l } } else { Rot {} }
+}
+/// Between -pi and pi.
+pub fn Rot.angle(q: Rot) -> f32 { std.f32.atan2(q.s, q.c) }
+/// Part of the way from `q` to `r`, for turns of less than half a circle.
+@inline fn Rot.toward(q: Rot, r: Rot, t: f32) -> Rot {
+    Rot { c: q.c + (r.c - q.c) * t, s: q.s + (r.s - q.s) * t }.normal()
+}
+
+/// Where something is and how it is turned.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Pose { pub at: Vec2 = Vec2 {}, pub rot: Rot = Rot {} }
+
+@inline pub fn Pose.apply(p: Pose, v: Vec2) -> Vec2 { p.at.add(p.rot.apply(v)) }
+@inline pub fn Pose.undo(p: Pose, v: Vec2) -> Vec2 { p.rot.undo(v.sub(p.at)) }
+/// `other` as seen from `p`.
+@inline fn Pose.seen(p: Pose, other: Pose) -> Pose { Pose { at: p.undo(other.at), rot: p.rot.seen(other.rot) } }
+
+/// An upright box.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Area { pub lo: Vec2, pub hi: Vec2 }
+
+@inline pub fn Area.overlaps(a: Area, b: Area) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y
+}
+@inline pub fn Area.contains(a: Area, b: Area) -> bool {
+    a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && b.hi.x <= a.hi.x && b.hi.y <= a.hi.y
+}
+@inline fn less(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline fn more(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline fn within(x: f32, lo: f32, hi: f32) -> f32 { more(lo, less(x, hi)) }
+@inline fn size(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+@inline fn Area.join(a: Area, b: Area) -> Area {
+    Area { lo: vec(less(a.lo.x, b.lo.x), less(a.lo.y, b.lo.y)), hi: vec(more(a.hi.x, b.hi.x), more(a.hi.y, b.hi.y)) }
+}
+@inline fn Area.grown(a: Area, by: f32) -> Area {
+    Area { lo: vec(a.lo.x - by, a.lo.y - by), hi: vec(a.hi.x + by, a.hi.y + by) }
+}
+/// Half the way around, the cost a tree wants small.
+@inline fn Area.girth(a: Area) -> f32 { (a.hi.x - a.lo.x) + (a.hi.y - a.lo.y) }
+
+/// Four numbers worked on at once.
+@derive(Copy)
+struct F4 { raw: simd<f32, 4> }
+
+@inline fn four(a: [f32; 4]) -> F4 { F4 { raw: std.simd.f32x4.from_array(a) } }
+@inline fn all(x: f32) -> F4 { F4 { raw: std.simd.f32x4.splat(x) } }
+@inline fn F4.lanes(a: F4) -> [f32; 4] { std.simd.f32x4.to_array(a.raw) }
+@inline fn F4.add(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.add(a.raw, b.raw) } }
+@inline fn F4.sub(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.sub(a.raw, b.raw) } }
+@inline fn F4.mul(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.mul(a.raw, b.raw) } }
+@inline fn F4.div(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.div(a.raw, b.raw) } }
+@inline fn F4.min(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.min(a.raw, b.raw) } }
+@inline fn F4.max(a: F4, b: F4) -> F4 { F4 { raw: std.simd.f32x4.max(a.raw, b.raw) } }
+@inline fn F4.least(a: F4) -> f32 { std.simd.f32x4.reduce_min(a.raw) }
+@inline fn F4.most(a: F4) -> f32 { std.simd.f32x4.reduce_max(a.raw) }
+/// Per lane: `t` where `a > b`, else `f`.
+@inline fn F4.over(a: F4, b: F4, t: F4, f: F4) -> F4 { F4 { raw: std.simd.f32x4.select(a.raw > b.raw, t.raw, f.raw) } }
+
+/// The box with room for the way ahead. What is so fast that it soon leaves any box gets none: that would only find it
+/// neighbours it never meets.
+fn Area.ahead(a: Area, way: Vec2) -> Area {
+    if size(way.x) + size(way.y) > 2.0 * a.girth() { return a }
+    Area { lo: vec(a.lo.x + less(way.x, 0.0), a.lo.y + less(way.y, 0.0)), hi: vec(a.hi.x + more(way.x, 0.0), a.hi.y + more(way.y, 0.0)) }
+}

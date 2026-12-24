@@ -1,0 +1,26 @@
+/// Going back in time as the page does it.
+namespace play
+
+test "going back and doing the same again ends in the same state, with hands and weights too" {
+    let s = new()
+    let _ = start(s)
+    for i in 0..70u32 { step(s, 1.0, if i > 20 && i < 50 { 1 } else { 0 }, if i == 33 { 1 } else { 0 }, 84.0 + i.to_f32() * 0.05, 3.0) }
+    let want = checksum(s)
+    assert prove(s) == 1
+    assert back(s, 27) == 27 && now(s) == 27
+    for i in 27..70u32 { step(s, 1.0, if i > 20 && i < 50 { 1 } else { 0 }, if i == 33 { 1 } else { 0 }, 84.0 + i.to_f32() * 0.05, 3.0) }
+    assert checksum(s) == want
+    // Doing something else from there leads elsewhere, and the proof still holds.
+    let _ = back(s, 27)
+    for _ in 27..70u32 { step(s, -1.0, 0, 0, 0.0, 0.0) }
+    assert checksum(s) != want
+    assert prove(s) == 1
+}
+
+test "no more than twenty seconds are kept, and one cannot go back further" {
+    let s = new()
+    for _ in 0..1300u32 { step(s, 0.0, 0, 0, 0.0, 0.0) }
+    assert oldest(s) > 0 && now(s) - oldest(s) >= 1190
+    assert back(s, 3) == oldest(s)
+    assert now(s) == oldest(s)
+}

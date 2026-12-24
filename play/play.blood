@@ -1,0 +1,281 @@
+/// What the page calls. `play_new` makes the one `State`; the page keeps its number and hands it to every other call.
+namespace play
+
+/// What a visitor does during one step. Steps are replayed from these, so nothing else may change the world.
+@derive(Copy)
+struct Input {
+    /// -1 back, 0 roll, 1 forward.
+    drive: f32 = 0.0
+    held: bool = false
+    /// Drops a weight at x, y.
+    drop: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// The world as it was at one step, with what is not in the world itself.
+struct Save { at: u64, world: bp.World, hand: Option<bp.JointId>, bodies: Vec<bp.BodyId> }
+
+/// How often the world is saved, and how many saves are kept: twenty seconds.
+const EVERY: u64 = 10
+const SAVES: u64 = 120
+
+struct State {
+    world: bp.World
+    bodies: Vec<bp.BodyId> = []
+    motors: Vec<bp.JointId> = []
+    hand: Option<bp.JointId> = .None
+    log: Vec<Input> = []
+    saves: Vec<Save> = []
+    /// The timing half of the page.
+    trial: bp.World
+    cast: Vec<bp.BodyId> = []
+    ops: Vec<f32> = []
+}
+
+@export("play_new")
+pub fn new() -> u64 {
+    std.hot.box_new<State>(State { world: bp.World.new(bp.Settings {}), trial: bp.World.new(bp.Settings {}) })
+}
+
+/// A fresh road. Returns how many bodies there are.
+fn State.start(mut s: State) -> u32 {
+    s.world = bp.World.new(bp.Settings {})
+    s.bodies = []
+    s.motors = []
+    s.hand = .None
+    s.log = []
+    s.saves = []
+    let cast = scenes.build(scenes.road().ops, mut s.world) catch { _ => return 0 }
+    s.motors.push(cast.joints[0])
+    s.motors.push(cast.joints[1])
+    s.bodies = std.mem.take(mut cast.bodies)
+    s.bodies.len().to_u32()
+}
+
+const HAND: bp.Spring = bp.Spring { hertz: 5.0, damping: 0.8 }
+
+/// The one place where an input reaches the world.
+fn State.play(mut s: State, i: Input) {
+    let motor = if i.drive == 0.0 { bp.Motor { speed: 0.0, torque: 3.0 } } else { bp.Motor { speed: -26.0 * i.drive, torque: 14.0 } }
+    for m in s.motors { s.world.drive(m, .Some(motor)) catch { _ => {} } }
+    if i.drive != 0.0 { s.help(i.drive) catch { _ => {} } }
+    let at = bp.vec(i.x, i.y)
+    if i.drop { s.drop_weight(at) catch { _ => {} } }
+    if s.hand is .Some(h) {
+        if i.held { s.world.pull_to(h, at) catch { _ => {} } } else { s.world.cut(h) catch { _ => {} }; s.hand = .None }
+    } else if i.held {
+        let found: Vec<bp.ShapeId> = []
+        s.world.at_point(at, bp.Seek {}, mut found)
+        for f in found {
+            let b = s.world.owner(f) catch { _ => continue }
+            let mass = s.world.mass(b) catch { _ => 0.0 }
+            if mass > 0.0 {
+                s.hand = .Some(s.world.grab(b, at, HAND, 600.0 * mass + 200.0) catch { _ => continue })
+                break
+            }
+        }
+    }
+    s.world.step(1.0 / 60.0)
+}
+
+/// With the throttle down the car is nudged on through what lies in its way and turned back onto its wheels.
+fn State.help(mut s: State, drive: f32) fails { bp.Error } {
+    let car = s.bodies[scenes.CAR]
+    let mass = s.world.mass(car)?
+    let lean = s.world.pose(car)?.rot
+    // How far it leans, past a half turn as well: 1 when it lies on its roof.
+    let tilt = if lean.c > 0.0 { lean.s } else if lean.s < 0.0 { -1.0 } else { 1.0 }
+    s.world.twist(car, mass * (-14.0 * tilt - 3.0 * s.world.spin(car)?))?
+    let slow = std.f32.max(0.0, 1.0 - drive * s.world.velocity(car)?.x / 11.0)
+    s.world.push(car, bp.vec(mass * 14.0 * drive * slow, 0.0))?
+}
+
+fn State.drop_weight(mut s: State, at: bp.Vec2) fails { bp.Error } {
+    let b = s.world.add(bp.Body { at, velocity: bp.vec(0.0, -8.0) })?
+    s.world.attach(b, bp.Shape.ball(0.9)?, bp.Skin { density: 12.0 })?
+    s.bodies.push(b)
+}
+
+/// One step of 1/60 second.
+fn State.step(mut s: State, drive: f32, held: u32, drop: u32, x: f32, y: f32) {
+    let now = s.log.len()
+    // Having gone back to a save, that save is still there.
+    let have = s.saves.len() > 0 && s.saves[s.saves.len() - 1].at == now
+    if now % EVERY == 0 && !have {
+        if s.saves.len() == SAVES { let _ = s.saves.remove(0) catch { _ => return } }
+        s.saves.push(Save { at: now, world: s.world.clone(), hand: s.hand, bodies: s.bodies.clone() })
+    }
+    let i = Input { drive, held: held != 0, drop: drop != 0, x, y }
+    s.log.push(i)
+    s.play(i)
+}
+
+/// Goes back to step `to`, or to the oldest one kept, and returns where that is. Later steps are forgotten.
+fn State.back(mut s: State, to: u32) -> u32 {
+    while s.saves.len() > 1 && s.saves[s.saves.len() - 1].at > to.to_u64() { let _ = s.saves.pop() catch { _ => break } }
+    if s.saves.len() == 0 { return 0 }
+    let k = s.saves.len() - 1
+    let at = s.saves[k].at
+    let until = std.num.min(std.num.max(to.to_u64(), at), s.log.len())
+    s.world = s.saves[k].world.clone()
+    s.hand = s.saves[k].hand
+    s.bodies = s.saves[k].bodies.clone()
+    for i in at..until { s.play(s.log[i]) }
+    s.log.truncate(until)
+    until.to_u32()
+}
+
+/// Steps made so far, and the oldest step that can still be gone back to.
+fn State.now(s: State) -> u32 { s.log.len().to_u32() }
+fn State.oldest(s: State) -> u32 { if s.saves.len() == 0 { 0 } else { s.saves[0].at.to_u32() } }
+
+/// Runs everything since the oldest save once more on the side and tells whether it ends the same, to the last bit.
+fn State.prove(mut s: State) -> u32 {
+    if s.saves.len() == 0 { return 1 }
+    let want = s.world.checksum()
+    let at = s.saves[0].at
+    let world = std.mem.replace(mut s.world, s.saves[0].world.clone())
+    let bodies = std.mem.replace(mut s.bodies, s.saves[0].bodies.clone())
+    let hand = s.hand
+    s.hand = s.saves[0].hand
+    for i in at..s.log.len() { s.play(s.log[i]) }
+    let same = s.world.checksum() == want
+    s.world = world
+    s.bodies = bodies
+    s.hand = hand
+    if same { 1 } else { 0 }
+}
+
+fn State.checksum(s: State) -> u64 { s.world.checksum() }
+
+/// x, y, cosine, sine and 1 when asleep, for every body. Returns how many bodies.
+fn State.poses(s: State, mut out: [f32]) -> u32 { fill(s.world, s.bodies, mut out) }
+
+fn fill(w: bp.World, bodies: [bp.BodyId], mut out: [f32]) -> u32 {
+    let n = std.num.min(bodies.len(), out.len() / 5)
+    for i in 0..n {
+        let p = w.pose(bodies[i]) catch { _ => continue }
+        out[i * 5] = p.at.x
+        out[i * 5 + 1] = p.at.y
+        out[i * 5 + 2] = p.rot.c
+        out[i * 5 + 3] = p.rot.s
+        out[i * 5 + 4] = if w.is_asleep(bodies[i]) catch { _ => false } { 1.0 } else { 0.0 }
+    }
+    n.to_u32()
+}
+
+/// Where the last step's hard blows were: x, y, speed. Returns how many.
+fn State.blows(s: State, mut out: [f32]) -> u32 {
+    let n: u64 = 0
+    for b in s.world.blows() {
+        if n * 3 + 3 > out.len() { break }
+        out[n * 3] = b.at.x
+        out[n * 3 + 1] = b.at.y
+        out[n * 3 + 2] = b.speed
+        n += 1
+    }
+    n.to_u32()
+}
+
+/// The hand's line: target x, y and held x, y. Returns 0 when it holds nothing.
+fn State.hand(s: State, mut out: [f32]) -> u32 {
+    if out.len() < 4 { return 0 }
+    if s.hand is .Some(h) {
+        let (a, b) = s.world.anchors(h) catch { _ => return 0 }
+        out[0] = a.x
+        out[1] = a.y
+        out[2] = b.x
+        out[3] = b.y
+        return 1
+    }
+    0
+}
+
+/// The script of the road or of a trial scene, for whoever draws it or builds it elsewhere. Returns how many numbers.
+@export("play_road")
+pub fn road(mut out: [f32]) -> u32 { copy(scenes.road().ops, mut out) }
+@export("play_script")
+pub fn script(scene: u32, size: u32, mut out: [f32]) -> u32 {
+    if scene.to_u64() >= scenes.ALL.len() { return 0 }
+    copy(scenes.ALL[scene.to_u64()].script(size).ops, mut out)
+}
+fn copy(ops: [f32], mut out: [f32]) -> u32 {
+    for i in 0..std.num.min(ops.len(), out.len()) { out[i] = ops[i] }
+    ops.len().to_u32()
+}
+
+/// Builds a trial scene and returns how many bodies it has.
+fn State.trial(mut s: State, scene: u32, size: u32) -> u32 {
+    if scene.to_u64() >= scenes.ALL.len() { return 0 }
+    s.trial = bp.World.new(bp.Settings { sleep: false })
+    let cast = scenes.build(scenes.ALL[scene.to_u64()].script(size).ops, mut s.trial) catch { _ => return 0 }
+    s.cast = std.mem.take(mut cast.bodies)
+    s.cast.len().to_u32()
+}
+fn State.trial_step(mut s: State) { s.trial.step(1.0 / 60.0) }
+fn State.trial_poses(s: State, mut out: [f32]) -> u32 { fill(s.trial, s.cast, mut out) }
+fn State.trial_checksum(s: State) -> u64 { s.trial.checksum() }
+
+
+// ---- The same, by number -------------------------------------------------------------------------------------
+
+@export("play_start")
+pub fn start(state: u64) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.start() } }
+@export("play_step")
+pub fn step(state: u64, drive: f32, held: u32, drop: u32, x: f32, y: f32) { std.hot.with_box_mut<State, ()>(state) { mut s => s.step(drive, held, drop, x, y) } }
+@export("play_back")
+pub fn back(state: u64, to: u32) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.back(to) } }
+@export("play_now")
+pub fn now(state: u64) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.now() } }
+@export("play_oldest")
+pub fn oldest(state: u64) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.oldest() } }
+@export("play_prove")
+pub fn prove(state: u64) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.prove() } }
+@export("play_checksum")
+pub fn checksum(state: u64) -> u64 { std.hot.with_box_mut<State, u64>(state) { mut s => s.checksum() } }
+@export("play_poses")
+pub fn poses(state: u64, mut out: [f32]) -> u32 {
+    let s = std.hot.box_take<State>(state)
+    let n = s.poses(mut out)
+    std.hot.box_put<State>(state, s)
+    n
+}
+@export("play_blows")
+pub fn blows(state: u64, mut out: [f32]) -> u32 {
+    let s = std.hot.box_take<State>(state)
+    let n = s.blows(mut out)
+    std.hot.box_put<State>(state, s)
+    n
+}
+@export("play_hand")
+pub fn hand(state: u64, mut out: [f32]) -> u32 {
+    let s = std.hot.box_take<State>(state)
+    let n = s.hand(mut out)
+    std.hot.box_put<State>(state, s)
+    n
+}
+@export("play_trial")
+pub fn trial(state: u64, scene: u32, size: u32) -> u32 { std.hot.with_box_mut<State, u32>(state) { mut s => s.trial(scene, size) } }
+@export("play_trial_step")
+pub fn trial_step(state: u64) { std.hot.with_box_mut<State, ()>(state) { mut s => s.trial_step() } }
+@export("play_trial_poses")
+pub fn trial_poses(state: u64, mut out: [f32]) -> u32 {
+    let s = std.hot.box_take<State>(state)
+    let n = s.trial_poses(mut out)
+    std.hot.box_put<State>(state, s)
+    n
+}
+@export("play_trial_checksum")
+pub fn trial_checksum(state: u64) -> u64 { std.hot.with_box_mut<State, u64>(state) { mut s => s.trial_checksum() } }
+
+/// Only what this entry reaches is exported, so it names every export; the page never calls it.
+@export("play_root")
+pub fn root(mut out: [f32]) -> u32 {
+    let s = new()
+    let n = start(s) + back(s, 0) + now(s) + oldest(s) + prove(s) + poses(s, mut out) + blows(s, mut out) + hand(s, mut out)
+    step(s, 0.0, 0, 0, 0.0, 0.0)
+    trial_step(s)
+    n += road(mut out) + script(0, 1, mut out) + trial(s, 0, 1) + trial_poses(s, mut out)
+    if checksum(s) == trial_checksum(s) { n + 1 } else { n }
+}

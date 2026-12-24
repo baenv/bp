@@ -1,0 +1,150 @@
+/// A scene is a list of numbers: an operation, then its values. Bodies are named by the order they are made in.
+///
+///     1 kind x y angle vx vy spin bullet            a body; kind 0 fixed, 1 driven, 2 free
+///     2 body x y r  density friction bounce         a ball
+///     3 body ax ay bx by r  density friction bounce a capsule
+///     4 body hw hh x y angle  density friction bounce
+///     5 body n x y ...  density friction bounce     a polygon
+///     6 body closed n x y ...  friction             ground
+///     7 a b x y  limited lo hi  driven speed torque a pin
+///     8 a b ax ay bx by length hertz damping        a rod; hertz 0 is stiff
+///     9 a b ax ay bx by length                      a rope
+///    10 a b x y axis_x axis_y hertz damping lo hi  driven speed torque   a wheel
+///    11 a group                                     bodies of one group do not collide with each other
+namespace scenes
+
+pub struct Script { pub ops: Vec<f32> = [], pub bodies: u32 = 0 }
+
+@derive(Copy)
+pub struct Feel { pub density: f32 = 1.0, pub friction: f32 = 0.6, pub bounce: f32 = 0.0 }
+
+fn Script.put(mut s: Script, xs: [f32]) { for x in xs { s.ops.push(x) } }
+
+pub fn Script.body(mut s: Script, kind: bp.Kind, x: f32, y: f32, angle: f32, vx: f32, vy: f32, spin: f32, bullet: bool) -> u32 {
+    let k: f32 = match kind { .Fixed => 0.0, .Driven => 1.0, .Free => 2.0 }
+    s.put([1.0, k, x, y, angle, vx, vy, spin, if bullet { 1.0 } else { 0.0 }])
+    s.bodies += 1
+    s.bodies - 1
+}
+pub fn Script.free(mut s: Script, x: f32, y: f32, angle: f32) -> u32 { s.body(.Free, x, y, angle, 0.0, 0.0, 0.0, false) }
+pub fn Script.fixed(mut s: Script) -> u32 { s.body(.Fixed, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false) }
+pub fn Script.ball(mut s: Script, b: u32, x: f32, y: f32, r: f32, f: Feel) {
+    s.put([2.0, b.to_f32(), x, y, r, f.density, f.friction, f.bounce])
+}
+pub fn Script.capsule(mut s: Script, b: u32, ax: f32, ay: f32, bx: f32, by: f32, r: f32, f: Feel) {
+    s.put([3.0, b.to_f32(), ax, ay, bx, by, r, f.density, f.friction, f.bounce])
+}
+pub fn Script.block(mut s: Script, b: u32, hw: f32, hh: f32, x: f32, y: f32, angle: f32, f: Feel) {
+    s.put([4.0, b.to_f32(), hw, hh, x, y, angle, f.density, f.friction, f.bounce])
+}
+pub fn Script.polygon(mut s: Script, b: u32, points: [f32], f: Feel) {
+    s.put([5.0, b.to_f32(), (points.len() / 2).to_f32()])
+    s.put(points)
+    s.put([f.density, f.friction, f.bounce])
+}
+pub fn Script.ground(mut s: Script, b: u32, closed: bool, points: [f32], friction: f32) {
+    s.put([6.0, b.to_f32(), if closed { 1.0 } else { 0.0 }, (points.len() / 2).to_f32()])
+    s.put(points)
+    s.put([friction])
+}
+pub fn Script.pin(mut s: Script, a: u32, b: u32, x: f32, y: f32) { s.put([7.0, a.to_f32(), b.to_f32(), x, y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+pub fn Script.hinge(mut s: Script, a: u32, b: u32, x: f32, y: f32, lo: f32, hi: f32) {
+    s.put([7.0, a.to_f32(), b.to_f32(), x, y, 1.0, lo, hi, 0.0, 0.0, 0.0])
+}
+pub fn Script.wheel(mut s: Script, a: u32, b: u32, x: f32, y: f32, hertz: f32, damping: f32, lo: f32, hi: f32, speed: f32, torque: f32) {
+    s.put([10.0, a.to_f32(), b.to_f32(), x, y, 0.0, 1.0, hertz, damping, lo, hi, 1.0, speed, torque])
+}
+pub fn Script.group(mut s: Script, b: u32, group: u32) { s.put([11.0, b.to_f32(), group.to_f32()]) }
+
+/// The bodies and joints a script made, by the numbers it gave them.
+pub struct Cast { pub bodies: Vec<bp.BodyId> = [], pub joints: Vec<bp.JointId> = [] }
+
+/// Builds a script in a world. Refuses one that is cut short or names a body it did not make.
+pub fn build(ops: [f32], mut w: bp.World) -> Cast fails { bp.Error } {
+    let cast = Cast {}
+    let groups: Vec<u32> = []
+    // Groups are needed when a shape is made, so read them first.
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i] == 1.0 { groups.push(0) }
+        if ops[i] == 11.0 {
+            let b = ops[i + 1].to_u64()
+            if b < groups.len() { groups[b] = ops[i + 2].to_u32() }
+        }
+        i += length(ops, i)?
+    }
+    i = 0
+    while i < ops.len() {
+        let n = length(ops, i)?
+        let o = ops[i..i + n]
+        i += n
+        if o[0] == 1.0 {
+            cast.bodies.push(w.add(bp.Body {
+                kind: if o[1] == 0.0 { .Fixed } else if o[1] == 1.0 { .Driven } else { .Free },
+                at: bp.vec(o[2], o[3]), angle: o[4], velocity: bp.vec(o[5], o[6]), spin: o[7], bullet: o[8] != 0.0,
+            })?)
+            continue
+        }
+        if o[0] == 11.0 { continue }
+        let who = o[1].to_u64()
+        if who >= cast.bodies.len() { fail bp.Error.Gone }
+        let b = cast.bodies[who]
+        let skin = if o[0] < 6.0 { bp.Skin { density: o[n - 3], friction: o[n - 2], bounce: o[n - 1] } } else { bp.Skin {} }
+        if groups[who] != 0 {
+            skin.groups = 1 << groups[who]
+            skin.meets = ~skin.groups
+        }
+        if o[0] == 2.0 { w.attach(b, bp.Shape.ball_at(bp.vec(o[2], o[3]), o[4])?, skin)? }
+        else if o[0] == 3.0 { w.attach(b, bp.Shape.capsule(bp.vec(o[2], o[3]), bp.vec(o[4], o[5]), o[6])?, skin)? }
+        else if o[0] == 4.0 {
+            w.attach(b, bp.Shape.block_at(o[2], o[3], bp.Pose { at: bp.vec(o[4], o[5]), rot: bp.Rot.of(o[6]) })?, skin)?
+        }
+        else if o[0] == 5.0 { w.attach(b, bp.Shape.polygon(points(o[3..n - 3]))?, skin)? }
+        else if o[0] == 6.0 {
+            skin.friction = o[n - 1]
+            w.ground(b, points(o[4..n - 1]), o[2] != 0.0, skin)?
+        }
+        else {
+            let other = o[2].to_u64()
+            if other >= cast.bodies.len() { fail bp.Error.Gone }
+            let c = cast.bodies[other]
+            let at = bp.vec(o[3], o[4])
+            if o[0] == 7.0 {
+                cast.joints.push(w.join(b, at, c, at, .Pin { angle: limit(o[5], o[6], o[7]), motor: motor(o[8], o[9], o[10]) }, false)?)
+            } else if o[0] == 8.0 {
+                let spring: Option<bp.Spring> = if o[8] > 0.0 { .Some(bp.Spring { hertz: o[8], damping: o[9] }) } else { .None }
+                cast.joints.push(w.join(b, at, c, bp.vec(o[5], o[6]), .Rod { length: o[7], spring }, false)?)
+            } else if o[0] == 9.0 {
+                cast.joints.push(w.join(b, at, c, bp.vec(o[5], o[6]), .Rope { length: o[7] }, false)?)
+            } else {
+                cast.joints.push(w.join(b, at, c, at, .Wheel {
+                    axis: bp.vec(o[5], o[6]), spring: bp.Spring { hertz: o[7], damping: o[8] },
+                    travel: bp.Range { lo: o[9], hi: o[10] }, motor: motor(o[11], o[12], o[13]),
+                }, false)?)
+            }
+        }
+    }
+    cast
+}
+
+fn limit(on: f32, lo: f32, hi: f32) -> Option<bp.Range> { if on != 0.0 { .Some(bp.Range { lo, hi }) } else { .None } }
+fn motor(on: f32, speed: f32, torque: f32) -> Option<bp.Motor> { if on != 0.0 { .Some(bp.Motor { speed, torque }) } else { .None } }
+fn points(xs: [f32]) -> Vec<bp.Vec2> {
+    let out: Vec<bp.Vec2> = []
+    for k in 0..xs.len() / 2 { out.push(bp.vec(xs[k * 2], xs[k * 2 + 1])) }
+    out
+}
+
+/// How many numbers the operation at `i` takes.
+fn length(ops: [f32], i: u64) -> u64 fails { bp.Error } {
+    let left = ops.len() - i
+    let op = ops[i].to_u64()
+    let n: u64 = match op {
+        1 => 9, 2 => 8, 3 => 10, 4 => 10, 7 => 11, 8 => 10, 9 => 8, 10 => 14, 11 => 3,
+        5 => if left > 2 { 6 + 2 * ops[i + 2].to_u64() } else { 0 },
+        6 => if left > 3 { 5 + 2 * ops[i + 3].to_u64() } else { 0 },
+        _ => 0,
+    }
+    if n == 0 || n > left { fail bp.Error.BadNumber }
+    n
+}

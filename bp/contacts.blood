@@ -1,0 +1,259 @@
+/// Which shapes may touch, and where they do.
+namespace bp
+
+/// Shapes this close already push, so that they meet without a jolt, and the overlap a resting contact keeps. Metres.
+const NEAR: f32 = 0.02
+const SLOP: f32 = 0.005
+
+/// Looks for new neighbours of every shape that left its box.
+fn World.find_pairs(mut w: World) {
+    for k in 0..w.moved.len() {
+        let s = w.moved[k]
+        let area = w.parts[s.to_u64()].roomy
+        let kind = w.bodies[w.parts[s.to_u64()].body.to_u64()].kind
+        if kind != .Fixed {
+            let leaf = w.fixed.first(area)
+            while leaf != NONE {
+                w.pair_up(s, w.fixed.nodes[leaf.to_u64()].data)
+                leaf = w.fixed.next(leaf, area)
+            }
+        }
+        let leaf = w.moving.first(area)
+        while leaf != NONE {
+            let other = w.moving.nodes[leaf.to_u64()].data
+            // Two that moved find each other twice; the smaller one asks.
+            if other != s && !(w.parts[other.to_u64()].moved && other < s) { w.pair_up(s, other) }
+            leaf = w.moving.next(leaf, area)
+        }
+    }
+    for s in w.moved { w.parts[s.to_u64()].moved = false }
+    w.moved.clear()
+}
+
+@inline
+fn Skin.agrees(a: Skin, b: Skin) -> bool { (a.groups & b.meets) != 0 && (b.groups & a.meets) != 0 }
+
+fn World.pair_up(mut w: World, s: u32, t: u32) {
+    let a = s
+    let b = t
+    let ba = w.parts[a.to_u64()].body
+    let bb = w.parts[b.to_u64()].body
+    if ba == bb { return }
+    // Without a free body there is nothing to push, only a ghost has something to report.
+    let ghost = w.parts[a.to_u64()].skin.ghost || w.parts[b.to_u64()].skin.ghost
+    if !ghost && w.bodies[ba.to_u64()].kind != .Free && w.bodies[bb.to_u64()].kind != .Free { return }
+    if !w.parts[a.to_u64()].skin.agrees(w.parts[b.to_u64()].skin) { return }
+    if w.jointed(ba, bb) { return }
+    let key = pair_key(a, b)
+    if !w.pairs.insert(key) { return }
+    // Ground first, then the shape with more corners: the touch functions count on it.
+    if w.parts[a.to_u64()].shape.rank() < w.parts[b.to_u64()].shape.rank() { a = t; b = s }
+    let pa = w.parts[a.to_u64()]
+    let pb = w.parts[b.to_u64()]
+    if pa.shape.ground && pb.shape.ground { w.pairs.remove(key); return }
+    let c = Contact {
+        a, b, body_a: pa.body, body_b: pb.body, ghost,
+        ledge: if pa.skin.one_way { .A } else if pb.skin.one_way { .B } else { .None },
+        friction: std.f32.sqrt(pa.skin.friction * pb.skin.friction), bounce: more(pa.skin.bounce, pb.skin.bounce),
+    }
+    let i = w.free_contact
+    if i == NONE {
+        i = w.contacts.len().to_u32()
+        w.contacts.push(c)
+    } else {
+        w.free_contact = w.contacts[i.to_u64()].slot
+        w.contacts[i.to_u64()] = c
+    }
+    for side in 0..2u32 {
+        let body = (if side == 0 { pa.body } else { pb.body }).to_u64()
+        let link = i * 2 + side
+        let head = w.bodies[body].contacts
+        w.contacts[i.to_u64()].links[side.to_u64()].next = head
+        if head != NONE { w.contacts[(head >> 1).to_u64()].links[(head & 1).to_u64()].prev = link }
+        w.bodies[body].contacts = link
+    }
+    w.activate(i)
+}
+
+@inline
+fn Shape.rank(s: Shape) -> u64 { if s.ground { 100 } else { s.hull.n } }
+
+fn World.jointed(w: World, a: u32, b: u32) -> bool {
+    let link = w.bodies[a.to_u64()].joints
+    while link != NONE {
+        let j = w.joints[(link >> 1).to_u64()]
+        if !j.collide && (if (link & 1) == 0 { j.body_b } else { j.body_a }) == b { return true }
+        link = j.links[(link & 1).to_u64()].next
+    }
+    false
+}
+
+@inline
+fn World.activate(mut w: World, i: u32) {
+    if w.contacts[i.to_u64()].slot != NONE { return }
+    w.contacts[i.to_u64()].slot = w.active.len().to_u32()
+    w.active.push(i)
+}
+
+fn World.drop_contact(mut w: World, i: u32) {
+    let c = w.contacts[i.to_u64()]
+    if c.touching { w.left.push(Touch { a: w.shape_id(c.a), b: w.shape_id(c.b), ghost: c.ghost }) }
+    for side in 0..2u64 {
+        let l = c.links[side]
+        let body = (if side == 0 { c.body_a } else { c.body_b }).to_u64()
+        if l.prev == NONE { w.bodies[body].contacts = l.next }
+        else { w.contacts[(l.prev >> 1).to_u64()].links[(l.prev & 1).to_u64()].next = l.next }
+        if l.next != NONE { w.contacts[(l.next >> 1).to_u64()].links[(l.next & 1).to_u64()].prev = l.prev }
+    }
+    if c.slot != NONE {
+        let last = w.active[w.active.len() - 1]
+        w.active[c.slot.to_u64()] = last
+        w.contacts[last.to_u64()].slot = c.slot
+        w.active.truncate(w.active.len() - 1)
+    }
+    w.pairs.remove(pair_key(c.a, c.b))
+    w.contacts[i.to_u64()] = Contact { slot: w.free_contact }
+    w.free_contact = i
+}
+
+/// Brings every awake contact up to date and carries the old pushes over.
+fn World.touch_all(mut w: World, dt: f32) {
+    let margin = NEAR * w.settings.scale
+    let slop = SLOP * w.settings.scale
+    let k: u64 = 0
+    while k < w.active.len() {
+        let i = w.active[k]
+        let at = i.to_u64()
+        let ia = w.contacts[at].body_a.to_u64()
+        let ib = w.contacts[at].body_b.to_u64()
+        let qa = w.bodies[ia].rot
+        let qb = w.bodies[ib].rot
+        let there = Pose { at: w.bodies[ia].at, rot: qa }.seen(Pose { at: w.bodies[ib].at, rot: qb })
+        let slack = w.contacts[at].slack
+        if slack > 0.0 {
+            let from = w.contacts[at].seen
+            let turn = vec(there.rot.c - from.rot.c, there.rot.s - from.rot.s).length()
+            let inner = w.bodies[ib].inner
+            if there.at.sub(from.at).length() + turn * (w.bodies[ib].wide + size(inner.x) + size(inner.y)) < slack {
+                k += 1
+                w.touch_again(at, ia, ib, dt)
+                continue
+            }
+        }
+        let a = w.contacts[at].a.to_u64()
+        let b = w.contacts[at].b.to_u64()
+        if !w.parts[a].roomy.overlaps(w.parts[b].roomy) {
+            // The last contact takes this place, so look here again.
+            w.drop_contact(i)
+            continue
+        }
+        k += 1
+        let hull = w.parts[b].shape.hull.placed(there)
+        let m = meet(w.parts[a].shape, hull, there.apply(w.parts[b].shape.middle), margin, slop)
+        let old = w.contacts[at].spots
+        let had = w.contacts[at].count
+        w.contacts[at].seen = there
+        // Places further off than the margin were left out, so they stay out for a small part of it.
+        w.contacts[at].slack = more(m.clear, 0.25 * margin)
+        w.contacts[at].facing = m.normal
+        w.contacts[at].normal = qa.apply(m.normal)
+        w.contacts[at].count = m.count
+        let inner = w.bodies[ia].inner
+        let offset = w.bodies[ia].center.sub(w.bodies[ib].center)
+        for s in 0..m.count {
+            let on_a = m.spots[s].at.sub(inner)
+            let ra = qa.apply(on_a)
+            let press = Press { ra, rb: ra.add(offset), gap: m.spots[s].gap, id: m.spots[s].id }
+            for o in 0..had {
+                if old[o].id == press.id { press.push = old[o].push; press.rub = old[o].rub }
+            }
+            w.contacts[at].kept[s] = Kept { on_a, on_b: qb.undo(press.rb), gap: press.gap }
+            w.contacts[at].spots[s] = press
+        }
+        w.note_touch(at, dt)
+    }
+}
+
+/// The shapes lie almost as they did when they were compared: the same places touch, only the gaps have changed.
+@inline
+fn World.touch_again(mut w: World, at: u64, ia: u64, ib: u64, dt: f32) {
+    let count = w.contacts[at].count
+    if count == 0 { return }
+    let qa = w.bodies[ia].rot
+    let qb = w.bodies[ib].rot
+    let offset = w.bodies[ib].center.sub(w.bodies[ia].center)
+    let normal = qa.apply(w.contacts[at].facing)
+    w.contacts[at].normal = normal
+    for s in 0..count {
+        let kept = w.contacts[at].kept[s]
+        let ra = qa.apply(kept.on_a)
+        let rb = qb.apply(kept.on_b)
+        w.contacts[at].spots[s].ra = ra
+        w.contacts[at].spots[s].rb = rb
+        w.contacts[at].spots[s].gap = kept.gap + offset.add(rb).sub(ra).dot(normal)
+    }
+    w.note_touch(at, dt)
+}
+
+/// Tells whether the two touch now, and lists it when that changed.
+@inline
+fn World.note_touch(mut w: World, at: u64, dt: f32) {
+    if w.contacts[at].ledge != .None { w.contacts[at].pass = w.passage(at, dt) }
+    let c = w.contacts[at]
+    let was = c.touching
+    let now = c.count > 0 && c.pass == .No && (!c.ghost || c.spots[0].gap <= 0.0 || (c.count > 1 && c.spots[1].gap <= 0.0))
+    if now == was { return }
+    w.contacts[at].touching = now
+    let touch = Touch { a: w.shape_id(c.a), b: w.shape_id(c.b), ghost: c.ghost }
+    if !now { w.ended.push(touch); return }
+    w.began.push(touch)
+    if c.ghost { return }
+    for body in [c.body_a.to_u64(), c.body_b.to_u64()] {
+        if w.bodies[body].slot == NONE && w.bodies[body].kind == .Free { w.rouse(body) }
+    }
+}
+
+/// How directly something has to stand on a ledge: the cosine of 45 degrees.
+const UPRIGHT: f32 = 0.7
+
+/// Whether the other shape of a contact goes through the ledge this step.
+fn World.passage(w: World, at: u64, dt: f32) -> Pass {
+    let c = w.contacts[at]
+    if c.count == 0 { return .No }
+    let (ledge, other, out) = if c.ledge == .A { (c.body_a, c.body_b, c.normal) } else { (c.body_b, c.body_a, c.normal.neg()) }
+    let a = w.bodies[ledge.to_u64()]
+    if a.rot.apply(vec(0.0, 1.0)).dot(out) < UPRIGHT { return .Through }
+    let gap = if c.count > 1 { less(c.spots[0].gap, c.spots[1].gap) } else { c.spots[0].gap }
+    let slop = 2.0 * SLOP * w.settings.scale
+    if c.pass == .Sinking { return if gap < -slop { .Through } else { .Sinking } }
+    if c.touching { return .No }
+    // New here, or on its way out. It lands when it is no deeper than its own speed can have brought it in one step.
+    let fall = w.bodies[other.to_u64()].v.sub(a.v).dot(out)
+    if gap >= -slop || (c.pass == .No && gap >= 1.5 * dt * fall - slop) { .No } else { .Through }
+}
+
+/// Lets a body drop through the one-way shapes it stands on.
+pub fn World.sink(mut w: World, id: BodyId) fails { Error } {
+    let i = w.find(id)?
+    let link = w.bodies[i].contacts
+    while link != NONE {
+        let c = w.contacts[(link >> 1).to_u64()]
+        let mine: Ledge = if (link & 1) == 0 { .A } else { .B }
+        if c.ledge != .None && c.ledge != mine && c.touching {
+            w.rouse(i)
+            w.contacts[(link >> 1).to_u64()].pass = .Sinking
+        }
+        link = c.links[(link & 1).to_u64()].next
+    }
+}
+
+/// Whether body `i` is on its way through shape `t`.
+fn World.passes(w: World, i: u64, t: u32) -> bool {
+    let link = w.bodies[i].contacts
+    while link != NONE {
+        let c = w.contacts[(link >> 1).to_u64()]
+        if (c.a == t || c.b == t) && c.pass != .No { return true }
+        link = c.links[(link & 1).to_u64()].next
+    }
+    false
+}

@@ -1,0 +1,108 @@
+namespace bp
+
+const PIN: Hold = Hold.Pin { angle: .None, motor: .None }
+
+fn hanging() -> (World, BodyId) fails { Error } {
+    let w = World.new(Settings { sleep: false })
+    let g = w.add(Body { kind: .Fixed })?
+    (w, g)
+}
+fn World.ball(mut w: World, x: f32, y: f32) -> BodyId fails { Error } {
+    let b = w.add(Body { at: vec(x, y) })?
+    w.attach(b, Shape.ball(0.2)?, Skin {})?
+    b
+}
+
+test "a chain keeps its links together" {
+    let (w, g) = hanging()?
+    let links: Vec<BodyId> = []
+    let before = g
+    for i in 0..12u32 {
+        let x = i.to_f32() * 0.5
+        let b = w.add(Body { at: vec(x + 0.25, 0.0) })?
+        w.attach(b, Shape.capsule(vec(-0.2, 0.0), vec(0.2, 0.0), 0.05)?, Skin {})?
+        let _ = w.join(before, vec(x, 0.0), b, vec(x, 0.0), PIN, false)?
+        before = b
+        links.push(b)
+    }
+    for _ in 0..300u32 {
+        w.step(1.0 / 60.0)
+        for i in 1..links.len() {
+            let a = w.pose(links[i - 1])?.apply(vec(0.25, 0.0))
+            let b = w.pose(links[i])?.apply(vec(-0.25, 0.0))
+            assert a.sub(b).length() < 0.03
+        }
+    }
+}
+
+test "a pin turns no further than its limits" {
+    let (w, g) = hanging()?
+    let b = w.add(Body { at: vec(1.0, 0.0) })?
+    w.attach(b, Shape.block(1.0, 0.1)?, Skin {})?
+    let _ = w.join(g, Vec2 {}, b, Vec2 {}, .Pin { angle: .Some(Range { lo: -0.5, hi: 0.5 }), motor: .None }, false)?
+    for _ in 0..240u32 { w.step(1.0 / 60.0) }
+    let a = w.pose(b)?.rot.angle()
+    assert a < -0.47 && a > -0.53
+}
+
+test "a motor reaches its speed, and stalls when it is too weak" {
+    for (torque, moves) in [(500.0f32, true), (1.0f32, false)] {
+        let (w, g) = hanging()?
+        let b = w.add(Body { at: vec(1.0, 0.0) })?
+        w.attach(b, Shape.block(1.0, 0.1)?, Skin {})?
+        let _ = w.join(g, Vec2 {}, b, Vec2 {}, .Pin { angle: .None, motor: .Some(Motor { speed: 3.0, torque }) }, false)?
+        for _ in 0..60u32 { w.step(1.0 / 60.0) }
+        assert (w.spin(b)? > 2.8) == moves
+    }
+}
+
+test "a rod keeps its length and a rope is slack until it is not" {
+    let (w, g) = hanging()?
+    let a = w.ball(2.0, 0.0)?
+    let _ = w.join(g, Vec2 {}, a, vec(2.0, 0.0), .Rod { length: 2.0, spring: .None }, false)?
+    let b = w.ball(0.0, -0.5)?
+    let _ = w.join(g, Vec2 {}, b, vec(0.0, -0.5), .Rope { length: 3.0 }, false)?
+    let slack = true
+    for i in 0..240u32 {
+        w.step(1.0 / 60.0)
+        assert (w.pose(a)?.at.length() - 2.0).abs() < 0.02
+        let far = w.pose(b)?.at.length()
+        assert far < 3.03
+        if i == 20 && far > 1.5 { slack = false }
+    }
+    assert slack
+    assert w.pose(b)?.at.length() > 2.95
+}
+
+test "a wheel stays on its axis and a hand pulls no harder than told" {
+    let (w, _) = hanging()?
+    let car = w.add(Body { gravity: 0.0, upright: true })?
+    w.attach(car, Shape.block(1.0, 0.3)?, Skin { density: 20.0 })?
+    let tyre = w.ball(0.7, -0.5)?
+    let _ = w.join(car, vec(0.7, -0.5), tyre, vec(0.7, -0.5), .Wheel { axis: vec(0.0, 1.0), spring: Spring { hertz: 4.0 }, travel: Range { lo: -0.2, hi: 0.2 }, motor: .None }, false)?
+    for _ in 0..120u32 {
+        w.step(1.0 / 60.0)
+        let at = w.pose(car)?.undo(w.pose(tyre)?.at)
+        assert (at.x - 0.7).abs() < 0.01
+        assert at.y > -0.72 && at.y < -0.28
+    }
+    let stone = w.ball(5.0, 0.0)?
+    let weak = w.grab(stone, vec(5.0, 0.0), Spring { hertz: 5.0 }, 0.5 * 10.0 * w.mass(stone)?)?
+    w.pull_to(weak, vec(5.0, 3.0))?
+    for _ in 0..60u32 { w.step(1.0 / 60.0) }
+    assert w.pose(stone)?.at.y < -1.0
+    w.cut(weak)?
+    assert !w.has_joint(weak)
+}
+
+test "setting a motor to what it already is wakes nobody" {
+    let (w, _) = floor_world(Settings {})?
+    let a = w.crate(0.0, 0.5, 0.5)?
+    let b = w.crate(2.0, 0.5, 0.5)?
+    let still: Option<Motor> = .Some(Motor { speed: 0.0, torque: 1.0 })
+    let j = w.join(a, vec(1.0, 0.5), b, vec(1.0, 0.5), .Pin { angle: .None, motor: still }, false)?
+    for _ in 0..200u32 { w.drive(j, still)?; w.step(1.0 / 60.0) }
+    assert w.is_asleep(a)?
+    w.drive(j, .Some(Motor { speed: 1.0, torque: 1.0 }))?
+    assert !w.is_asleep(a)?
+}

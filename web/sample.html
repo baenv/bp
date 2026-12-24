@@ -1,0 +1,16 @@
+<u>let</u> world = bp.World.new(bp.Settings {})
+world.reserve(<s>500</s>, <s>2000</s>)
+
+<u>let</u> floor = world.add(bp.Body { kind: .Fixed })?
+world.attach(floor, bp.Shape.block(<s>50.0</s>, <s>1.0</s>)?, bp.Skin {})?
+
+<u>let</u> crate = world.add(bp.Body { at: bp.vec(<s>0.0</s>, <s>6.0</s>) })?
+world.attach(crate, bp.Shape.block(<s>0.5</s>, <s>0.5</s>)?, bp.Skin { friction: <s>0.4</s> })?
+
+<i>// every frame</i>
+world.step(<s>1.0</s> / <s>60.0</s>)
+<u>for</u> blow <u>in</u> world.blows() { thud(blow.at, blow.speed) }
+
+<i>// save the whole world, then return to that moment</i>
+<u>let</u> saved = world.clone()
+world = saved

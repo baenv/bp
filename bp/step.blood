@@ -1,0 +1,268 @@
+/// One step of time.
+namespace bp
+
+/// Moves the world on by `dt` seconds. Use the same `dt` every time, 1/60 is usual, and call it as often as the clock
+/// needs. Nothing happens for less than a microsecond, and more than a second counts as one.
+pub fn World.step(mut w: World, seconds: f32) {
+    w.began.clear()
+    w.ended.clear()
+    w.hard.clear()
+    if !(seconds >= 1.0e-6) { return }
+    let dt = less(seconds, 1.0)
+    w.settings = w.settings.sound()
+    w.steps += 1
+    w.find_pairs()
+    w.touch_all(dt)
+    // Those dropped above, and those that a call between the steps took apart.
+    for t in w.left { w.ended.push(t) }
+    w.left.clear()
+    let d = std.mem.replace(mut w.desk, Desk {})
+    let p = pace(dt, w.settings)
+    w.load(mut d, p.h, top_spin(dt))
+    w.ready_joints(mut d, p.h)
+    w.pack(mut d, p)
+    for _ in 0..w.settings.substeps {
+        speed_up(mut d.motion, d.pull)
+        start_pins(d, mut d.motion.view_of_mut())
+        for i in d.joints { w.joints[i.to_u64()].start(mut d.motion.view_of_mut()) }
+        start_contacts(d.packs, mut d.motion.view_of_mut())
+        solve_pins(d.rounds, mut d.quads.view_of_mut(), mut d.pins.view_of_mut(), mut d.motion.view_of_mut(), p, true)
+        for i in d.joints { w.joints[i.to_u64()].solve(mut d.motion.view_of_mut(), p, true) }
+        press_contacts(mut d.packs.view_of_mut(), mut d.motion.view_of_mut(), p)
+        move_on(mut d.motion, p.h)
+        solve_pins(d.rounds, mut d.quads.view_of_mut(), mut d.pins.view_of_mut(), mut d.motion.view_of_mut(), p, false)
+        for i in d.joints { w.joints[i.to_u64()].solve(mut d.motion.view_of_mut(), p, false) }
+        relax_contacts(mut d.packs.view_of_mut(), mut d.motion.view_of_mut(), p)
+    }
+    bounce_contacts(mut d.packs.view_of_mut(), mut d.motion.view_of_mut(), w.settings.bounce_from * w.settings.scale)
+    w.unpack(d.packs)
+    w.keep_pins(d)
+    w.land(mut d, dt)
+    d.motion.clear()
+    d.pull.clear()
+    d.colors.clear()
+    d.picked.clear()
+    d.color_of.clear()
+    d.packs.clear()
+    d.joints.clear()
+    d.pins.clear()
+    d.quads.clear()
+    d.rounds.clear()
+    d.bullets.clear()
+    w.desk = d
+    w.settle_down()
+}
+
+/// The fastest anything goes, in metres a second.
+const TOP_SPEED: f32 = 400.0
+/// Half a turn in a step is as much as the way there can be followed.
+@inline fn top_spin(dt: f32) -> f32 { 0.5 * PI / dt }
+@inline fn Vec2.held(v: Vec2, top: f32) -> Vec2 { vec(within(v.x, -top, top), within(v.y, -top, top)) }
+
+/// Copies what is awake into the tight list the solver works on. Place 0 stands for everything that never moves.
+fn World.load(mut w: World, mut d: Desk, h: f32, spin: f32) {
+    d.motion.push(Motion {})
+    d.pull.push(Pull {})
+    let g = w.settings.gravity
+    let top = TOP_SPEED * w.settings.scale
+    for i in w.awake {
+        let b = w.bodies[i.to_u64()]
+        // Whatever a game asks for, a step starts with speeds it can work with.
+        let v = b.v.held(top)
+        d.motion.push(Motion { vx: v.x, vy: v.y, w: within(b.w, -spin, spin) })
+        d.pull.push(if b.kind == .Free {
+            Pull {
+                v: g.scale(b.gravity).plus(b.force, b.im).scale(h).held(top), w: within(b.torque * b.ii * h, -spin, spin),
+                keep: 1.0 / (1.0 + h * b.drag), keep_spin: 1.0 / (1.0 + h * b.spin_drag),
+            }
+        } else { Pull {} })
+    }
+}
+
+fn speed_up(mut motion: Vec<Motion>, pull: Vec<Pull>) {
+    for i in 1..motion.len() {
+        let p = pull[i]
+        motion[i].vx = (motion[i].vx + p.v.x) * p.keep
+        motion[i].vy = (motion[i].vy + p.v.y) * p.keep
+        motion[i].w = (motion[i].w + p.w) * p.keep_spin
+    }
+}
+
+fn move_on(mut motion: Vec<Motion>, h: f32) {
+    for i in 1..motion.len() {
+        let m = motion[i]
+        let turn = h * m.w
+        let c = m.c - turn * m.s
+        let s = m.s + turn * m.c
+        let k = 1.0 / std.f32.sqrt(c * c + s * s)
+        motion[i].x = m.x + h * m.vx
+        motion[i].y = m.y + h * m.vy
+        motion[i].c = c * k
+        motion[i].s = s * k
+    }
+}
+
+/// Puts bodies where the step took them, stops the fast ones at the first fixed thing in their way, and renews boxes.
+fn World.land(mut w: World, mut d: Desk, dt: f32) {
+    let top = TOP_SPEED * w.settings.scale
+    let spin = top_spin(dt)
+    let calm = CALM * w.settings.scale
+    for k in 0..w.awake.len() {
+        let i = w.awake[k].to_u64()
+        let b = w.bodies[i]
+        let m = d.motion[k + 1]
+        if !std.f32.is_finite(m.x + m.y + m.vx + m.vy + m.w + m.c + m.s) {
+            // Joints with a lever hundreds of times the size of a body can throw it beyond all numbers. It stays where it
+            // was, at rest, and what pushed it is forgotten.
+            m = Motion {}
+            w.forget_pushes(b)
+        }
+        let gone = vec(m.x, m.y).held(top * dt)
+        let from = b.center
+        let turned = b.rot
+        b.v = vec(m.vx, m.vy)
+        b.w = m.w
+        if b.kind == .Free {
+            let fast = b.v.length()
+            if fast > top { b.v = b.v.scale(top / fast) }
+            b.w = within(b.w, -spin, spin)
+        }
+        b.center = from.add(gone)
+        b.rot = Rot { c: m.c, s: m.s }.after(b.rot).normal()
+        b.at = b.center.sub(b.rot.apply(b.inner))
+        b.force = Vec2 {}
+        b.torque = 0.0
+        if b.kind == .Free {
+            let pace = more(b.v.length(), size(b.w) * b.wide)
+            b.still = if b.sleeps && pace < calm { b.still + dt } else { 0.0 }
+        }
+        w.bodies[i] = b
+        if b.kind == .Free {
+            let way = gone.length() + size(m.s) * b.wide
+            if way > 0.5 * b.thin {
+                if b.bullet { d.bullets.push(i.to_u32()) } else { w.stop_short(i, from, turned, false) }
+            }
+        }
+        w.refit(i, dt)
+    }
+    // Bullets look at where everything else ended up.
+    for i in d.bullets {
+        let m = d.motion[w.bodies[i.to_u64()].slot.to_u64() + 1]
+        let b = w.bodies[i.to_u64()]
+        let turned = b.rot.after(Rot { c: m.c, s: -m.s }).normal()
+        w.stop_short(i.to_u64(), b.center.sub(vec(m.x, m.y).held(top * dt)), turned, true)
+        w.refit(i.to_u64(), dt)
+    }
+}
+
+/// A new box leaves room for this many steps of flight. A heap that falls would otherwise get new boxes at every step.
+const AHEAD: f32 = 4.0
+
+/// Gives a body's shapes new boxes where they left the old ones.
+fn World.refit(mut w: World, i: u64, dt: f32) {
+    let b = w.bodies[i]
+    let pose = Pose { at: b.at, rot: b.rot }
+    let s = b.shapes
+    while s != NONE {
+        let area = w.parts[s.to_u64()].shape.hull.area(pose)
+        if !w.parts[s.to_u64()].roomy.contains(area) {
+            let roomy = area.grown(ROOM * w.settings.scale).ahead(b.v.scale(AHEAD * dt))
+            w.parts[s.to_u64()].roomy = roomy
+            w.moving.move_to(w.parts[s.to_u64()].leaf, roomy)
+            w.note_moved(s)
+        }
+        s = w.parts[s.to_u64()].next
+    }
+}
+
+fn World.forget_pushes(mut w: World, b: Mass) {
+    let link = b.contacts
+    while link != NONE {
+        let i = (link >> 1).to_u64()
+        for k in 0..2u64 { w.contacts[i].spots[k].push = 0.0; w.contacts[i].spots[k].rub = 0.0 }
+        link = w.contacts[i].links[(link & 1).to_u64()].next
+    }
+    link = b.joints
+    while link != NONE {
+        let i = (link >> 1).to_u64()
+        w.joints[i].forget()
+        link = w.joints[i].links[(link & 1).to_u64()].next
+    }
+}
+
+/// Follows a fast body from where it was and leaves it at the first thing it would have gone through. It keeps its speed,
+/// so the next step handles the hit.
+fn World.stop_short(mut w: World, i: u64, from: Vec2, turned: Rot, bullet: bool) {
+    let b = w.bodies[i]
+    let first: f32 = 1.0
+    let s = b.shapes
+    while s != NONE {
+        let p = w.parts[s.to_u64()]
+        s = p.next
+        if p.skin.ghost || p.skin.one_way { continue }
+        let path = Path { from, to: b.center, turn0: turned, turn1: b.rot, center: b.inner }
+        let area = p.shape.hull.area(path.at(0.0)).join(p.shape.hull.area(path.at(1.0)))
+        let leaf = w.fixed.first(area)
+        while leaf != NONE {
+            first = w.first_hit(w.fixed.nodes[leaf.to_u64()].data, p, path, i, first)
+            leaf = w.fixed.next(leaf, area)
+        }
+        if !bullet { continue }
+        leaf = w.moving.first(area)
+        while leaf != NONE {
+            first = w.first_hit(w.moving.nodes[leaf.to_u64()].data, p, path, i, first)
+            leaf = w.moving.next(leaf, area)
+        }
+    }
+    if first < 1.0 {
+        b.rot = turned.toward(b.rot, first)
+        b.center = from.lerp(b.center, first)
+        b.at = b.center.sub(b.rot.apply(b.inner))
+        w.bodies[i] = b
+    }
+}
+
+/// When `p` reaches shape `t`, if that is before `first`.
+fn World.first_hit(w: World, t: u32, p: Part, path: Path, body: u64, first: f32) -> f32 {
+    let q = w.parts[t.to_u64()]
+    if q.body.to_u64() == body || q.skin.ghost || !p.skin.agrees(q.skin) || w.jointed(body.to_u32(), q.body) { return first }
+    if w.bodies[q.body.to_u64()].bullet { return first }
+    if q.skin.one_way && w.passes(body, t) { return first }
+    let there = Pose { at: w.bodies[q.body.to_u64()].at, rot: w.bodies[q.body.to_u64()].rot }
+    // In the frame of the still shape, where the numbers are small.
+    let seen = Path {
+        from: there.undo(path.from), to: there.undo(path.to), turn0: there.rot.seen(path.turn0), turn1: there.rot.seen(path.turn1),
+        center: path.center,
+    }
+    let start = seen.at(0.0).apply(p.shape.middle)
+    if q.shape.ground {
+        // Ground lets things through from behind, and what is already leaving is not in its way.
+        let n = q.shape.hull.normal(0)
+        let v = q.shape.hull.corner(0)
+        if start.sub(v).dot(n) < 0.0 || seen.at(1.0).apply(p.shape.middle).sub(v).dot(n) > start.sub(v).dot(n) { return first }
+    }
+    let slop = SLOP * w.settings.scale
+    match arrive(q.shape.hull, p.shape.hull, seen, slop) {
+        // Up is up in the frame of the shape's body.
+        .At { t, normal } => if q.skin.one_way && normal.y < UPRIGHT { first } else { less(first, t) }
+        .Clear => first
+        // Touching from the start: the contact handles it. When the contact is overrun the body may still sink, but only
+        // by a quarter of its thickness in a step, and the contact has it out again before the next quarter is gone. The
+        // middle never gets through: a step takes it at most half of the way that is left.
+        .Close => {
+            for k in 1..4u32 {
+                match arrive(q.shape.hull, p.shape.hull.inset(0.25 * k.to_f32() * w.bodies[body].thin), seen, slop) {
+                    .At { t, .. } => { return less(first, t) }
+                    .Clear => { return first }
+                    .Close => {}
+                }
+            }
+            let middle = Hull { xs: [p.shape.middle.x; 8], ys: [p.shape.middle.y; 8] }
+            let left = gap_between(q.shape.hull, middle.placed(seen.at(0.0))).far - q.shape.hull.radius
+            if left > 0.0 {
+                if arrive(q.shape.hull, middle, seen, less(slop, 0.5 * left)) is .At { t, .. } { return less(first, t) }
+            }
+            first
+        }
+    }
+}

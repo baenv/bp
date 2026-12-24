@@ -1,0 +1,2 @@
+/// Things to simulate, written as plain numbers so that any engine can be given exactly the same scene.
+Package { name: "scenes", src: ".", caps: [], test_caps: [], deps: [Dep { name: "bp" }] }

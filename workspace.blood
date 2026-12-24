@@ -1,0 +1,4 @@
+Workspace {
+    members: ["bp", "scenes", "bench", "play", "game", "pack"]
+    toolchain: "0.0.21"
+}

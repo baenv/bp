@@ -1,0 +1,2 @@
+/// Puts the page and everything it needs into one file that opens from disk.
+Package { name: "pack", src: ".", entry: "pack.main", caps: [.Stdio, .Env, .Fs] }

@@ -1,0 +1,120 @@
+/// The road of the demo: one long world to drive through, with something to break every few metres.
+namespace scenes
+
+/// Bodies of the road by number: the ground is 0, the car 1, its wheels 2 and 3.
+pub const CAR: u64 = 1
+pub const WHEELS: [u64; 2] = [2, 3]
+
+struct Road { points: Vec<f32> = [] }
+fn Road.to(mut r: Road, x: f32, y: f32) { r.points.push(x); r.points.push(y) }
+
+pub fn road() -> Script {
+    let s = Script {}
+    let g = s.fixed()
+    let light = Feel { density: 0.15 }
+
+    let car = s.free(0.0, 1.0, 0.0)
+    s.polygon(car, [-1.8, -0.3, 1.7, -0.3, 1.8, 0.05, 0.9, 0.2, 0.3, 0.75, -1.1, 0.75, -1.8, 0.2], Feel { density: 0.8, friction: 0.2 })
+    // The weight sits low, and a plough keeps what lies on the road from getting under the wheels.
+    s.block(car, 0.55, 0.15, 0.0, -0.45, 0.0, Feel { density: 9.0, friction: 0.2 })
+    s.polygon(car, [1.75, -0.3, 2.15, -0.68, 2.3, -0.68, 1.95, 0.1, 1.75, 0.1], Feel { density: 0.5, friction: 0.1 })
+    for x in [-1.1f32, 1.15f32] {
+        let tyre = s.free(x, 0.5, 0.0)
+        s.ball(tyre, 0.0, 0.0, 0.5, Feel { density: 1.2, friction: 1.6 })
+        s.wheel(car, tyre, x, 0.5, 4.0, 0.7, -0.3, 0.3, 0.0, 0.0)
+    }
+
+    let r = Road {}
+    r.to(-14.0, 26.0)
+    r.to(-13.0, 0.0)
+    r.to(9.0, 0.0)
+    // Rolling hills.
+    for i in 0..41u32 {
+        let k = i.to_f32() / 40.0
+        let grow = std.f32.min(k * 5.0, std.f32.min((1.0 - k) * 5.0, 1.0))
+        r.to(10.0 + 30.0 * k, grow * (0.7 - 0.7 * bp.Rot.of(k * 6.2831853 * 3.0).c))
+    }
+    // The gorge, with a bridge hung over it.
+    r.to(46.0, 0.0)
+    r.to(48.0, -7.0)
+    r.to(68.0, -7.0)
+    r.to(70.0, 0.0)
+    // A ramp, and the drop behind it.
+    r.to(100.0, 0.0)
+    r.to(112.0, 3.4)
+    r.to(112.4, 0.0)
+    r.to(168.0, 0.0)
+    // The basin with the balls.
+    r.to(190.0, 0.0)
+    r.to(194.0, -2.6)
+    r.to(210.0, -2.6)
+    r.to(216.0, 0.0)
+    r.to(238.0, 0.0)
+    r.to(239.0, 26.0)
+    s.ground(g, false, r.points, 0.9)
+
+    let before = g
+    for i in 0..24u32 {
+        let x = 46.5 + i.to_f32()
+        let b = s.free(x, -0.125, 0.0)
+        s.block(b, 0.5, 0.125, 0.0, 0.0, 0.0, Feel { density: 3.0, friction: 0.9 })
+        s.pin(before, b, x - 0.5, -0.125)
+        before = b
+    }
+    s.pin(before, g, 70.0, -0.125)
+
+    // A wall of light crates.
+    for row in 0..7u32 {
+        for k in 0..4u32 {
+            let b = s.free(84.0 + k.to_f32() * 0.92, 0.45 + row.to_f32() * 0.9, 0.0)
+            s.block(b, 0.45, 0.45, 0.0, 0.0, 0.0, light)
+        }
+    }
+    // Barrels where the ramp lands.
+    for i in 0..15u32 {
+        let row = if i < 5 { 0u32 } else if i < 9 { 1u32 } else if i < 12 { 2u32 } else if i < 14 { 3u32 } else { 4u32 }
+        let first = [0u32, 5, 9, 12, 14][row.to_u64()]
+        let b = s.free(121.0 + (i - first).to_f32() * 1.02 + row.to_f32() * 0.51, 0.5 + row.to_f32() * 0.88, 0.0)
+        s.ball(b, 0.0, 0.0, 0.5, Feel { density: 0.25 })
+    }
+    // Dolls on a staircase.
+    for i in 0..7u32 {
+        let h = 0.35 * (7 - i).to_f32()
+        s.block(g, 0.7, h, 139.0 + i.to_f32() * 1.4, h + 4.0, 0.0, Feel {})
+    }
+    for k in 0..10u32 { doll(mut s, 138.8 + (k % 5).to_f32() * 1.5, 9.9 + (k / 5).to_f32() * 2.6, k + 1) }
+
+    // A heavy ball on a chain over the road; pulled aside and let go, it reaches the tower.
+    before = g
+    for i in 0..9u32 {
+        let y = 8.65 - i.to_f32() * 0.7
+        let b = s.free(159.7, y, 0.0)
+        s.capsule(b, 0.0, 0.3, 0.0, -0.3, 0.08, Feel { density: 2.0 })
+        s.pin(before, b, 159.7, y + 0.35)
+        before = b
+    }
+    let ball = s.free(159.7, 1.6, 0.0)
+    s.ball(ball, 0.0, 0.0, 1.1, Feel { density: 1.2 })
+    s.pin(before, ball, 159.7, 2.7)
+
+    // A tower one crate wide, and a pyramid behind it.
+    for i in 0..14u32 {
+        let b = s.free(168.0, 0.5 + i.to_f32(), 0.0)
+        s.block(b, 0.5, 0.5, 0.0, 0.0, 0.0, light)
+    }
+    for row in 0..9u32 {
+        for k in 0..9 - row {
+            let b = s.free(180.0 + (k.to_f32() - 0.5 * (8 - row).to_f32()) * 1.05, 0.5 + row.to_f32(), 0.0)
+            s.block(b, 0.5, 0.5, 0.0, 0.0, 0.0, light)
+        }
+    }
+    // Balls and stones in the basin.
+    let d = Dice { state: 3 }
+    for i in 0..170u32 {
+        let b = s.free(195.0 + (i % 17).to_f32() * 0.85 + d.roll(-0.1, 0.1), -1.5 + (i / 17).to_f32() * 0.85, d.roll(-3.0, 3.0))
+        let size = d.roll(0.22, 0.4)
+        if i % 3 != 0 { s.ball(b, 0.0, 0.0, size, light) }
+        else { s.polygon(b, [size, 0.0, 0.3 * size, 0.95 * size, -0.8 * size, 0.6 * size, -0.8 * size, -0.6 * size, 0.3 * size, -0.95 * size], light) }
+    }
+    s
+}
