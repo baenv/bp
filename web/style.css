@@ -18,9 +18,19 @@ nav{position:absolute;top:24px;right:var(--edge);display:flex;gap:28px}
 .hub svg{width:20px;height:20px;fill:currentColor}
 h1{display:flex;gap:2px;margin-left:-2px;color:var(--red)}
 h1 svg{display:block;height:60px;fill:currentColor}
-.bob{position:relative;transform-origin:50% -104px;animation:swing 7s cubic-bezier(.37,0,.63,1) both}
+.bob{position:relative;transform-origin:50% -104px;animation:swing 7s cubic-bezier(.37,0,.63,1) both,beat 10s 7s infinite}
 .bob::before{content:"";position:absolute;left:calc(50% - 1px);bottom:calc(100% - 5px);height:130px;width:2px;background:linear-gradient(transparent,var(--red) 70%)}
+/* the logo hangs by the tip of its top block, which is off the middle */
+.mark{transform-origin:72% -104px}
+.mark::before{left:calc(72% - 1px)}
 @keyframes swing{0%{rotate:13deg}14%{rotate:-10deg}28%{rotate:7.5deg}42%{rotate:-5deg}56%{rotate:3deg}70%{rotate:-1.6deg}84%{rotate:.7deg}100%{rotate:0deg}}
+/* the name bleeds, slowly, and the logo beats once it has stopped swinging */
+.name{position:relative;font-size:65px}
+.name i{position:absolute;top:.85em;left:var(--x);width:.06em;height:var(--l);border-radius:0 0 1em 1em;background:var(--red);transform-origin:top;animation:run 7s var(--d) infinite both}
+.name i::after{content:"";position:absolute;left:-.01em;top:calc(100% - .08em);width:.08em;height:.11em;border-radius:50%/65% 65% 35% 35%;background:var(--red);animation:fall 7s var(--d) infinite both}
+@keyframes beat{0%,8%,100%{scale:1}2%{scale:1.08}4%{scale:.99}6%{scale:1.04}}
+@keyframes run{0%{transform:scaleY(0)}45%,52%{transform:scaleY(1)}75%,100%{transform:scaleY(0)}}
+@keyframes fall{0%,44%{opacity:0;transform:none}45%{opacity:1;transform:none;animation-timing-function:cubic-bezier(.5,0,.9,.6)}52%,100%{opacity:0;transform:translateY(.24em)}}
 .lead{margin-top:32px}
 
 .state{margin-top:16px;color:var(--soft)}
@@ -97,6 +107,6 @@ footer{margin:128px 0 64px;color:var(--faint);font-size:13px}
  #losses{grid-template-columns:minmax(0,1fr);gap:2px}#losses dd{margin-bottom:14px}
  #stats{display:none}pre{font-size:12.5px}
 }
-@media (prefers-reduced-motion:reduce){.bob{animation:none}.track::after{transition:none}}
+@media (prefers-reduced-motion:reduce){.bob{animation:none}.name i{display:none}.track::after{transition:none}}
 a{color:var(--red);text-decoration:none}
 a:hover{color:var(--hot);text-decoration:underline;text-underline-offset:4px}
