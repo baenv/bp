@@ -3,6 +3,8 @@ import { openBP, openRapier, TRIALS } from "./engines.js";
 import { Ink, printedRed } from "./ink.js";
 import { Painter, readScript } from "./road.js";
 import { BUILDS, LOSSES, SCENES } from "./numbers.js";
+import * as blood from "./blood.js";
+import { bits, heats } from "./acts.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -208,7 +210,19 @@ new IntersectionObserver(([e]) => (seen = e.isIntersecting)).observe(stage);
 // ---- The race ------------------------------------------------------------------------------------------------
 
 document.documentElement.style.setProperty("--print", `url(${printedRed()}) repeat 0 0/320px 16px`);
-let kind = 0;
+let kind = 0, heat = 3;
+/** The heats go through the scenes by themselves until one is chosen. */
+const run = heats(blood, () => { if (!chosen) heat = (heat + 1) % SCENES.length; chosen = false; line(); });
+let chosen = false;
+SCENES.forEach((s, i) => { const b = el("button", "", s.name); b.type = "button"; b.onclick = () => { heat = i; chosen = true; line(); }; $("heats").append(b); });
+/** Puts the chosen scene on the line. */
+function line() {
+  const now = (mine.times ? [mine, ...BUILDS] : BUILDS)[kind];
+  if (!now.size && !now.times[SCENES[heat].key]) heat = 0;
+  $("heats").hidden = !!now.size;
+  [...$("heats").children].forEach((b, i) => { b.setAttribute("aria-pressed", i === heat); b.disabled = !now.size && !now.times[SCENES[i].key]; });
+  if (now.size) run(now.size[0].pair, "KB"); else run(now.times[SCENES[heat].key]);
+}
 const mine = { tab: "this machine", times: null };
 const times = (a, b) => (Math.abs(a - b) < 0.05 * Math.max(a, b) ? ["level", "them"] : a <= b ? [`${num(b / a, 2)}× faster`, "win"] : [`${num(a / b, 2)}× slower`, "loss"]);
 
@@ -233,17 +247,7 @@ function bars() {
     return row;
   }));
   $("barnote").textContent = now.note;
-}
-
-function sums(got = {}) {
-  const cap = el("div", "sum cap");
-  cap.append(el("span", "", "scene"), el("span", "", "native"), el("span", "", "this browser"), el("span"));
-  $("sums").replaceChildren(cap, ...SCENES.map((s) => {
-    const row = el("div", "sum"), here = got[s.key], end = el("span");
-    if (here) end.append(el("b", "stamp", here === s.sum ? "equal" : "different"));
-    row.append(el("span", "", `${s.name}`), el("span", here ? "" : "them", s.sum), el("span", here ? "" : "soft", here ?? "not run yet"), end);
-    return row;
-  }));
+  line();
 }
 
 /**
@@ -273,11 +277,11 @@ async function race() {
     }
     mine.times[t.key] = [a / t.steps / rounds, b / t.steps / rounds];
     got[t.key] = hex(bp.trial.checksum());
-    kind = 0; bars(); sums(got);
+    kind = 0; heat = SCENES.findIndex((s) => s.key === t.key); bars();
   }
   const wins = Object.values(mine.times).filter(([a, b]) => times(a, b)[1] === "win").length;
   $("progress").textContent = `done. on this machine BP is faster in ${wins} of ${TRIALS.length} scenes.`;
-  $("samedo").textContent = Object.entries(got).every(([k, v]) => SCENES.find((s) => s.key === k).sum === v) ? "this browser got the same checksums." : "this browser got other checksums. that is a bug in BP.";
+  if (Object.entries(got).some(([k, v]) => SCENES.find((s) => s.key === k).sum !== v)) $("progress").textContent += " but it got other checksums. that is a bug in BP.";
   $("measure").disabled = false; racing = false;
 }
 $("measure").onclick = race;
@@ -288,5 +292,5 @@ $("measure").onclick = race;
   $("speedline").append(el("b", "stamp", num(best[1], 2) + "×"), ` faster on the ${best[0].name}.` + (worst[1] < 1 ? ` ${num(1 / worst[1], 2)}× slower on the ${worst[0].name}.` : worst[1] < 1.05 ? ` level on the ${worst[0].name}.` : ""));
 }
 LOSSES.forEach(([what, why]) => $("losses").append(el("dt", "", what), el("dd", "", why)));
-bars(); sums(); restart(); goTo(0);
+bars(); bits(blood, bp, TRIALS, SCENES, () => racing); restart(); goTo(0);
 requestAnimationFrame((t) => { last = t; frame(t); });

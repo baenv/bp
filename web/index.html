@@ -4,7 +4,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BP: 2D physics in Blood</title>
 <meta name="description" content="2D rigid body physics for games written in Blood. The same input gives the same bits, native and in the browser.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath fill='%23dc1f3a' d='M50 90C36.96 90 26 81.08 22.92 69L77.08 69C74 81.08 63.04 90 50 90ZM47 48L47 63L22.05 63C22.01 62.67 22 62.34 22 62C22 57.05 23.06 52.4 24.83 48ZM78 62L77.95 63L53 63L53 48L75.17 48C76.94 52.4 78 57.05 78 62ZM75.14 42.76L32.1 30.42C42.01 20.21 55.52 12.93 62.99 3.91C64.55 15.51 72.15 28.85 75.14 42.76Z'/%3E%3C/svg%3E">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{{base64:docs/logo.svg}}">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>{{text:web/style.css}}</style>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <filter id="torn" x="-4%" y="-12%" width="108%" height="124%">
@@ -16,14 +18,9 @@
 <main>
 <header>
   <nav><a href="game.html">the game</a><a class="hub" href="https://github.com/baenv/bp"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a></nav>
-  <h1 aria-label="Blood pressure"><span class="bob mark">{{text:web/logo.svg}}</span><span class="name">{{text:web/pressure.svg}}<i style="--x:0.1em;--l:0.16em;--d:2s"></i><i style="--x:1.56em;--l:0.2em;--d:4.4s"></i><i style="--x:2.5em;--l:0.15em;--d:6.8s"></i></span></h1>
-  <p class="lead">
-    <b class="stamp">BP</b> is 2D physics for games, written in <span class="whole"><b class="stamp">Blood</b>.</span><br>
-    tall stacks <b class="stamp">stay up</b>, fast bullets <b class="stamp">stop at walls</b>.<br>
-    replays match <b class="stamp">bit for bit</b>, native or in the browser.
-  </p>
-  <p class="state"><em>first version.</em> 2D only, one thread.</p>
-  <p class="go"><a href="game.html">play Pressure, a game made with it</a></p>
+  <h1 aria-label="Blood pressure"><span class="bob mark">{{text:web/logo.svg}}</span><span class="name" data-drips=".14 1.26 2.62" data-foot=".895">{{text:web/pressure.svg}}</span></h1>
+  <p class="lead">2D physics for games, written in Blood. the same input gives <span class="whole"><b class="stamp">the same bits</b>,</span> native or in the browser.</p>
+  <p class="go"><a href="game.html">play Pressure, a game made with it</a><a href="#use">use it</a></p>
 </header>
 
 <section id="road" aria-label="The road to play on">
@@ -48,55 +45,44 @@
   </div>
 </section>
 
-<section class="two" id="speed">
-  <div class="side">
-    <h2>Racing Rapier</h2>
-    <p id="speedline"></p>
-    <p>same scenes, same number of steps, one thread, nothing allowed to sleep.</p>
-    <button id="measure" class="link">measure on this machine</button>
-    <p id="progress" aria-live="polite"></p>
-  </div>
-  <div class="main">
-    <div class="tabs" id="kinds" role="tablist" aria-label="Measured where"></div>
-    <div id="bars"></div>
-    <p class="note" id="barnote"></p>
-  </div>
+<section class="wide act" id="speed">
+  <h2>Racing Rapier</h2>
+  <p class="say" id="speedline"></p>
+  <div class="tabs" id="kinds" role="tablist" aria-label="Measured where"></div>
+  <div class="scene-box"><canvas id="heat" role="img" aria-label="Two drops run to the heart, each as fast as its engine makes a step. All the numbers are in the table below."></canvas></div>
+  <div class="keys many" id="heats"></div>
+  <button id="measure" class="link">measure on this machine</button>
+  <p id="progress" aria-live="polite"></p>
+  <details class="fine"><summary>all the numbers</summary><div style="max-width:none"><div id="bars"></div><p class="note" id="barnote"></p><p class="note">same scenes, same number of steps, one thread, nothing allowed to sleep.</p></div></details>
+  <details class="fine" style="margin-top:12px"><summary>where it loses</summary><dl id="losses"></dl></details>
 </section>
 
-<section class="two" id="same">
-  <div class="side">
-    <h2>Bit for bit</h2>
-    <p>only add, subtract, multiply, divide and square root. no clock, no random numbers. send the players' input and another machine can rebuild the whole match.</p>
-  </div>
-  <div class="main">
-    <p class="prompt">checksum of where every body is and how it moves at the last step. <span class="do" id="samedo">press measure and this browser works them out itself.</span></p>
-    <div id="sums"></div>
-  </div>
+<section class="wide act" id="same">
+  <h2>Every bit the same</h2>
+  <p class="say">it runs here now. a square is one bit of where every body ends.</p>
+  <div class="scene-box"><canvas id="same-bits" role="img" aria-label="A scene runs in this browser. The 64 bits of its checksum end equal to the ones of native code."></canvas></div>
+  <div class="keys many" id="runs"></div>
+  <details class="fine"><summary>why</summary><p>only add, subtract, multiply, divide and square root. no clock, no random numbers. send the players' input and another machine can rebuild the whole match.</p></details>
 </section>
 
-<section class="two" id="use">
-  <div class="side">
-    <h2>In your game</h2>
-    <p>one Blood package that depends on no other. reserve room once, and no step asks for memory after that.</p>
-    <p><a href="https://github.com/baenv/bp#use-it">how to add it</a></p>
-  </div>
-  <div class="main"><pre>{{text:web/sample.html}}</pre></div>
+<section class="wide act" id="use">
+  <h2>In your game</h2>
+  <p class="say">one package that needs no other. <a class="link" href="https://github.com/baenv/bp#use-it">how to add it</a></p>
+  <div class="shell"><pre id="lines">{{text:web/sample.html}}</pre><button type="button" data-copy="lines">copy</button></div>
 </section>
 
-<section class="two" id="lose">
-  <div class="side">
-    <h2>Where it loses</h2>
-    <p>if you need these, use Rapier.</p>
-  </div>
-  <dl class="main" id="losses"></dl>
-</section>
-
-<footer>BP is free to use, MIT licence. Rapier 0.36.1 by Dimforge, Apache 2.0 licence. fonts Anton and JetBrains Mono, OFL licence. <a href="licences.txt">all licences</a>.</footer>
+<footer>first version: 2D only, one thread. free to use, MIT licence. Rapier 0.36.1 by Dimforge, Apache 2.0 licence. type: Anton and JetBrains Mono, OFL licence. <a href="licences.txt">all licences</a>.</footer>
 </main>
 
 <script type="text/plain" id="bp-wasm">{{base64:build/bp.wasm.gz}}</script>
 <script type="text/plain" id="rapier-wasm">{{base64:build/rapier.wasm.gz}}</script>
 <script type="module">
+const blood = (() => {
+{{module:web/blood.js}}
+return { ACCENT, CORAL, ROSE, DEEP, still, clamp, ease, fade, mist, dot, vessel, scene, heart, bead, tube, beat, line, write, stamp };
+})();
+{{module:web/bleed.js}}
+{{module:web/acts.js}}
 {{module:web/engines.js}}
 {{module:web/ink.js}}
 {{module:web/road.js}}

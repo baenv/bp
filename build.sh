@@ -19,4 +19,5 @@ for m in bp game rapier; do gzip -9nc "build/$m.wasm" > "build/$m.wasm.gz"; done
 blood build pack.main --opt 2 -o build/pack
 build/pack web/index.html build/site/index.html
 build/pack web/game.html build/site/game.html
+cp web/favicon.ico web/apple-touch-icon.png build/site/
 cat LICENSE licences/* > build/site/licences.txt
